@@ -37,6 +37,20 @@ class GameClient {
   /// 账号被拒时回调一次。登录页据此把错误留在屏幕上，而不是默默重连。
   void Function(String reason)? onAuthError;
 
+  /// 连接超时时回调。**每次中断只报一次**——重连循环会一直重试，
+  /// 每轮都弹一条 toast 会把人烦死；等真的连上了再复位。
+  void Function(String why)? onConnectTimeout;
+
+  /// 这一轮中断是否已经报过超时，避免重连期间反复弹。
+  bool _timeoutNotified = false;
+
+  /// 建立连接的超时时间。
+  ///
+  /// 局域网里握手通常是毫秒级，超过这个数基本就是地址填错、防火墙挡了，
+  /// 或者机器根本没起。给 8 秒：够慢网络握手，又不至于让人对着转圈干等。
+  /// 不设超时的话，某些网络下 `ready` 永远不完成，界面会一直停在「连接中」。
+  static const connectTimeout = Duration(seconds: 8);
+
   /// 握手成功时回调一次。
   void Function()? onWelcome;
 
@@ -56,6 +70,7 @@ class GameClient {
     _rejectReason = null;
     _welcomed = false;
     _attempt = 0;
+    _timeoutNotified = false;
     _open();
   }
 
@@ -74,13 +89,15 @@ class GameClient {
         .setStatus(_attempt == 0 ? ConnStatus.connecting : ConnStatus.retrying);
     try {
       final channel = WebSocketChannel.connect(Uri.parse(_url));
-      await channel.ready;
+      await channel.ready.timeout(connectTimeout);
       if (_disposed) {
         await channel.sink.close();
         return;
       }
       _channel = channel;
       _attempt = 0;
+      // 连上了，下次再断可以重新报一次超时。
+      _timeoutNotified = false;
       state.setStatus(ConnStatus.online);
       state.note('已连接 $_url', kind: LogKind.good);
 
@@ -105,6 +122,14 @@ class GameClient {
       _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
         _send({'type': Msg.ping});
       });
+    } on TimeoutException {
+      // 超时和「连不上」分开报：超时就意味着地址那头没回应，
+      // 用户该去查地址 / 服务端有没有起，而不是查密码。
+      if (!_timeoutNotified) {
+        _timeoutNotified = true;
+        onConnectTimeout?.call('连接服务器超时（${connectTimeout.inSeconds} 秒无响应）');
+      }
+      _fail('连接 $_url 超时');
     } catch (e) {
       _fail('连不上 $_url：$e');
     }

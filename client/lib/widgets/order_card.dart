@@ -323,7 +323,7 @@ class _OrderCardState extends State<OrderCard> {
       width: 58,
       decoration: BoxDecoration(
         color: scheme.primary.withValues(alpha: 0.05),
-        border: const Border(right: BorderSide(color: Colors.black12)),
+        border: Border(right: BorderSide(color: scheme.outlineVariant)),
       ),
       child: InkWell(
         onTap: () => setState(() => _mapOpen = !_mapOpen),
@@ -737,7 +737,7 @@ class _ClaimAction extends StatelessWidget {
                   Text(
                     '请按照要求进行配送',
                     style: theme.textTheme.labelSmall
-                        ?.copyWith(color: Colors.black54),
+                        ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                   ),
                 ],
               ),

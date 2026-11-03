@@ -370,6 +370,9 @@ pub struct ConfigPatch {
     /// 推荐单概率（百分比 0~100）。越界同样报错不夹取。
     #[serde(default)]
     pub recommend_percent: Option<u32>,
+    /// 压单时长（分钟 0~60）。0 = 关掉压单，订单生成即进大厅。
+    #[serde(default)]
+    pub hold_minutes: Option<u32>,
     #[serde(default)]
     pub allow_speeding: Option<bool>,
     #[serde(default)]

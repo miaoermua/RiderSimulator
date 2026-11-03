@@ -61,6 +61,12 @@ pub enum ClaimError {
     /// 客户端却发来了 claim——这要么是界面没刷新，要么是有人在绕过界面调接口，
     /// 两种情况的排查方向完全不同，日志里必须能分开。
     OutOfRange,
+    /// 订单还在压单期，尚未进大厅。
+    ///
+    /// 与 `OutOfRange` 分开：范围外是"这单不归你这一片"，
+    /// 压单是"这单还没上市"。对骑手而言两者都是看不见，
+    /// 但排查时（尤其是有人绕过界面直接调接口）必须能区分。
+    Held,
     /// 改派的目标就是这单现在的持有人——那不是改派。
     ///
     /// 单独给一个码是为了文案：`ALREADY_CLAIMED`（"订单已被抢走"）用在改派上，
@@ -98,6 +104,7 @@ impl ClaimError {
             ClaimError::RealtimeOnly => "REALTIME_ONLY",
             ClaimError::SameRider => "SAME_RIDER",
             ClaimError::OutOfRange => "OUT_OF_RANGE",
+            ClaimError::Held => "ORDER_HELD",
         }
     }
 
@@ -126,6 +133,7 @@ impl ClaimError {
             ClaimError::RealtimeOnly => "当前是模拟档，真人骑手只能在实时档上线",
             ClaimError::SameRider => "这单已经在该骑手手上了",
             ClaimError::OutOfRange => "超出派单范围",
+            ClaimError::Held => "订单还在压单期，稍后才会进大厅",
         }
     }
 }
@@ -150,6 +158,10 @@ pub fn check_claimable(
         OrderStatus::Pending => {}
         OrderStatus::Expired => return Err(ClaimError::OrderExpired),
         _ => return Err(ClaimError::AlreadyClaimed),
+    }
+    // 压单期的单，就算知道 id 也不许接——大厅里没有它，接口也得挡。
+    if order.is_held(now) {
+        return Err(ClaimError::Held);
     }
     if now > order.claim_deadline_min {
         return Err(ClaimError::OrderExpired);

@@ -227,6 +227,14 @@ export interface ConfigView {
    * 同一骑手同一订单结果恒定，刷新不会让标签闪。
    */
   recommend_percent: number;
+  /**
+   * 压单时长（分钟，0~60）。**0 = 不压单**。
+   *
+   * 新单生成后先在后台压这么久，不进大厅、不能被抢，到期才放出来。
+   * 用途是攒单：同一带的单攒到能合并了再一起放，骑手一次取多单，
+   * 单均成本被摊薄——「压低单价」是这么来的，不是改了计价公式。
+   */
+  hold_minutes: number;
   allow_speeding: boolean;
   allow_unrestricted: boolean;
   /** 允许真人骑手做违规操作（没过到位置就点「到店 / 送达」）。 */

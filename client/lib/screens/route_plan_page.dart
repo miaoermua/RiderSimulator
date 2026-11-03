@@ -104,8 +104,10 @@ class RoutePlanView extends StatelessWidget {
             if (onClose != null)
               Container(
                 padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-                decoration: const BoxDecoration(
-                  border: Border(bottom: BorderSide(color: Colors.black12)),
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(color: Theme.of(context).dividerColor),
+                  ),
                 ),
                 child: Row(
                   children: [

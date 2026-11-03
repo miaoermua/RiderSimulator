@@ -247,7 +247,7 @@ class _RiderHomePageState extends State<RiderHomePage> {
                       children: [
                         Expanded(
                           child: TabBar(
-                            dividerColor: Colors.black12,
+                            dividerColor: Theme.of(context).dividerColor,
                             tabs: [
                               Tab(text: _tabLabel('待抢', hall.length)),
                               Tab(text: _tabLabel('待取', pickup.length)),
@@ -497,7 +497,9 @@ class _NoticeStrip extends StatelessWidget {
     if (me == null) {
       rows.add(Container(
         width: double.infinity,
-        color: Colors.black12,
+        // 观战横幅的底色。用主题令牌而不是 black12——黑底主题里
+        // 12% 黑等于没有，横幅会整个消失。
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: const Text('观战中：你看到的是公开信息，无法抢单。'),
       ));
@@ -548,7 +550,8 @@ class _NoticeStrip extends StatelessWidget {
                   child: Icon(Icons.emoji_events_outlined,
                       size: 16, color: Colors.deepOrange.shade400),
                 ),
-              const Icon(Icons.chevron_right, size: 18, color: Colors.black38),
+              Icon(Icons.chevron_right,
+                  size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
             ],
           ),
         ),
@@ -686,14 +689,24 @@ class _OrderList extends StatelessWidget {
                     children: [
                       // 插画位。
                       //
-                      // 平台偏好模式要求这里换成"预留的插画"——所以给一个
-                      // 与插画同宽的占位块，两种模式之间切换时下面的文案不会跳位置。
+                      // 只有「大厅」用这张专门的骑手插画：大厅空着是跑单时
+                      // 最常盯着看的画面（等单），值得一张有内容的图。
+                      // 待取 / 待送为空说明还没接到单，沿用原来那张通用线稿——
+                      // 三个 tab 用同一张图反而显得没设计过。
                       //
-                      // TODO(illustration): 平台偏好专属插画待接入。
-                      // 换的时候把 `_IllustrationPlaceholder` 换成
-                      // `Image.asset('assets/illustrations/...')` 即可，
+                      // 平台偏好开启时非大厅页退到占位块（预留位），
+                      // 大厅仍然用真插画：偏好只改版式，不该把内容也拿掉。
+                      //
+                      // TODO(illustration): 平台偏好专属插画待接入。换的时候把
+                      // `_IllustrationPlaceholder` 换成 `Image.asset(...)` 即可，
                       // 尺寸保持 200 宽，别动下面的间距。
-                      if (platformPref)
+                      if (mode == OrderCardMode.hall)
+                        Image.asset(
+                          'assets/illustrations/hall_empty.png',
+                          width: 210,
+                          filterQuality: FilterQuality.medium,
+                        )
+                      else if (platformPref)
                         const _IllustrationPlaceholder()
                       else
                         // 插画是透明底的线稿，跟着主题走不会突兀。

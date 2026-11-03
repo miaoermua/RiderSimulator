@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { Badge, Button, Dropdown, Space, Tag, Tooltip, Typography, theme } from "antd";
 import {
   PauseCircleOutlined,
@@ -56,6 +57,32 @@ export function TopBar({ onOpenSettings }: { onOpenSettings: () => void }) {
   const snap = useStore((s) => s.snap);
   const tick = useStore((s) => s.tick);
 
+  /**
+   * 状态胶囊的外壳。尺寸钉成 `BAR_H`，与左右按钮落在同一条中线；
+   * 底色用 `colorFillTertiary`（4% 黑）而不是自定义灰，换算法时跟着变。
+   */
+  const pillStyle: CSSProperties = {
+    height: BAR_H,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 10,
+    paddingInline: 12,
+    borderRadius: token.borderRadiusLG,
+    background: token.colorFillTertiary,
+    border: `1px solid ${token.colorBorderSecondary}`,
+    whiteSpace: "nowrap",
+    // 60x 档下这里每 16ms 重渲染一次，固定宽度能少一次布局跳动。
+    flex: "0 0 auto",
+  };
+
+  /** 胶囊内部的竖线分隔。比加间距更能说明"同组、不同项"。 */
+  const sepStyle: CSSProperties = {
+    width: 1,
+    height: 14,
+    background: token.colorSplit,
+    flex: "0 0 auto",
+  };
+
   const isControl = role === "control";
   const c = snap?.config;
   const day = tick?.day ?? snap?.day ?? 0;
@@ -79,6 +106,16 @@ export function TopBar({ onOpenSettings }: { onOpenSettings: () => void }) {
 
   // 下拉按钮上只写倍率本身；暂停与否由状态点说，避免同一件事说两遍。
   const speedLabel = realtime ? "实时" : `${speed}x`;
+
+  /** 当前身份的文字。控制端是唯一能改世界的角色，所以单独用成功色标出来。 */
+  const roleText =
+    role === "control"
+      ? "控制端"
+      : role === "spectator"
+        ? "观战"
+        : role === "rider"
+          ? "骑手端"
+          : "未连接";
 
   /**
    * 一个状态点说完整件事，不再分「运行状态」和「连接状态」两颗。
@@ -129,40 +166,55 @@ export function TopBar({ onOpenSettings }: { onOpenSettings: () => void }) {
         烽火台
       </Typography.Title>
 
-      {/* 时间分两档：`第 N 天` 是背景信息，`HH:MM` 才是每次都要读的数。
-          以前两者同字号挤在一个 Title 里，视线没有落点；拆开后
-          小字天数退到次级色，时间保持 22px 等宽数字，读起来是一眼的事。 */}
-      <span
-        style={{
-          display: "inline-flex",
-          alignItems: "baseline",
-          gap: 6,
-          height: BAR_H,
-          whiteSpace: "nowrap",
-        }}
-      >
-        <span style={{ fontSize: 13, color: token.colorTextSecondary }}>第 {day} 天</span>
-        <span
-          style={{
-            fontSize: 22,
-            fontWeight: 600,
-            lineHeight: `${BAR_H}px`,
-            fontVariantNumeric: "tabular-nums",
-          }}
-        >
-          {hhmm(minute)}
+      {/* 状态胶囊：把「第 N 天 / HH:MM / 运行状态 / 天气」兜进一个容器。
+       *
+       * 之前这四件读数各自裸在顶栏上：时间是一段 22px 大字，状态是一颗
+       * Badge，天气是一枚 Tag，旁边还挨着「变速 / 暂停」按钮。高度对齐了，
+       * 但**归属没对齐**——一眼扫过去是一排互不相干的散件，分不清哪些是
+       * "读数"、哪些是"操作"。
+       *
+       * 兜进浅底圆角容器之后，四件读数成为一个整体，顶栏变成三段式：
+       * 名称（烽火台）｜读数（胶囊）｜操作（变速、暂停、设置）。
+       * 内部用 1px 竖线分隔，比加间距更能说明"同组但不同项"。
+       */}
+      <div style={pillStyle}>
+        <span style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
+          <span style={{ fontSize: 13, color: token.colorTextSecondary }}>第 {day} 天</span>
+          <span
+            style={{
+              fontSize: 20,
+              fontWeight: 600,
+              // 容器只有 32 高，22px 行高会顶到边框上，收到 1 倍行高。
+              lineHeight: 1,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {hhmm(minute)}
+          </span>
         </span>
-      </span>
 
-      <span style={boxStyle}>
-        <Badge status={state.status} text={state.text} />
-      </span>
+        <span style={sepStyle} aria-hidden />
 
-      {snap && (
+        <span style={{ display: "inline-flex", alignItems: "center" }}>
+          <Badge status={state.status} text={state.text} />
+        </span>
+
+        {snap && (
+          <>
+            <span style={sepStyle} aria-hidden />
+            {/* 天气从 Tag 退回纯文本：胶囊本身已经是一个容器，
+                里面再套一颗带底色的 Tag 就成了"盒中盒"。状态色由文字承担。 */}
+            <Tooltip title="天气对骑行速度的影响。接近 1 表示没影响，不显示系数。">
+              <span style={{ fontSize: 13, color: token.colorTextSecondary }}>{wxText}</span>
+            </Tooltip>
+          </>
+        )}
+      </div>
+
+      {/* 雨补与高峰留在胶囊**外面**：它们是偶发提示，不是稳态读数。
+          混进胶囊会让"今天什么天气"和"现在有没有加价"看起来同等重要。 */}
+      {snap && (snap.rain_bonus_cents > 0 || c?.is_peak) && (
         <Space size={GAP_TIGHT} align="center" style={{ height: BAR_H }}>
-          <Tooltip title="天气对骑行速度的影响。接近 1 表示没影响，不显示系数。">
-            <Tag style={tagStyle}>{wxText}</Tag>
-          </Tooltip>
           {snap.rain_bonus_cents > 0 && (
             <Tag color="blue" style={tagStyle}>
               雨补 {yuan(snap.rain_bonus_cents)}
@@ -201,10 +253,29 @@ export function TopBar({ onOpenSettings }: { onOpenSettings: () => void }) {
       </Tooltip>
 
       <Space size={GAP_INLINE} align="center" style={{ marginInlineStart: "auto", height: BAR_H }}>
-        <span style={boxStyle}>
-          <Tag color={role === "control" ? "green" : "default"} style={tagStyle}>
-            {role === "control" ? "控制端" : role === "spectator" ? "观战" : role === "rider" ? "骑手端" : "未连接"}
-          </Tag>
+        {/* 身份也兜一个小胶囊。
+            原来是裸 `Tag`——Tag 本来就带底色，和左边新加的状态胶囊撞成
+            两个"盒子"，一个绿一个灰，看起来像同一个层级的两块东西。
+            改成同款圆角容器、只让**控制端**上色：它不是稳态读数，
+            而是"当前这个窗口能改世界"的提醒，值得比"观战/未连接"更显眼。 */}
+        <span
+          style={{
+            height: BAR_H - TAG_INSET,
+            display: "inline-flex",
+            alignItems: "center",
+            paddingInline: 10,
+            borderRadius: token.borderRadius,
+            fontSize: 12,
+            fontWeight: 600,
+            whiteSpace: "nowrap",
+            color: role === "control" ? token.colorSuccess : token.colorTextSecondary,
+            background: role === "control" ? token.colorSuccessBg : token.colorFillTertiary,
+            border: `1px solid ${
+              role === "control" ? token.colorSuccessBorder : token.colorBorderSecondary
+            }`,
+          }}
+        >
+          {roleText}
         </span>
         {/* 连接状态不再单独一颗 Badge：已并入左侧的统一状态点
             （连不上 > 暂停 > 跑着）。同一件事说两遍只会让顶栏更挤。 */}

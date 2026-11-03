@@ -178,6 +178,8 @@ pub struct ConfigView {
     pub dispatch_radius_km: f64,
     /// 推荐单概率（百分比）。控制"订单被标推荐"的概率，与接单率无关。
     pub recommend_percent: u32,
+    /// 压单时长（分钟）。0 = 不压单。新单会在后台压这么久才进大厅。
+    pub hold_minutes: u32,
     pub allow_speeding: bool,
     pub allow_unrestricted: bool,
     /// 允许真人骑手未到位置就点到店 / 送达。
@@ -1065,7 +1067,19 @@ impl World {
             merchant_walk_difficulty: shop_walk,
             customer_walk_difficulty: cust_walk,
             created_at_min: now,
-            claim_deadline_min: now + self.cfg.claim_window_ticks() as u64,
+            // 压单：抢单截止跟着顺延同样长度。压 3 分钟却只有 3 分钟窗口的话，
+            // 单子刚进大厅就已经到期，等于直接流单。
+            claim_deadline_min: now
+                + self.cfg.hold_minutes as u64
+                + self.cfg.claim_window_ticks() as u64,
+            // 到期时刻在这里落定，之后改配置只影响新单（见字段注释）。
+            hall_hold_until_min: if self.cfg.hold_minutes == 0 {
+                0
+            } else {
+                now + self.cfg.hold_minutes as u64
+            },
+            // 压单的等 `announce_hall_entries` 到期放行；没压的同一 tick 就播。
+            hall_announced: false,
             picked_up_at_min: None,
             delivered_at_min: None,
             fee,
@@ -1177,7 +1191,19 @@ impl World {
             merchant_walk_difficulty: shop_walk,
             customer_walk_difficulty: 0,
             created_at_min: now,
-            claim_deadline_min: now + self.cfg.claim_window_ticks() as u64,
+            // 压单：抢单截止跟着顺延同样长度。压 3 分钟却只有 3 分钟窗口的话，
+            // 单子刚进大厅就已经到期，等于直接流单。
+            claim_deadline_min: now
+                + self.cfg.hold_minutes as u64
+                + self.cfg.claim_window_ticks() as u64,
+            // 到期时刻在这里落定，之后改配置只影响新单（见字段注释）。
+            hall_hold_until_min: if self.cfg.hold_minutes == 0 {
+                0
+            } else {
+                now + self.cfg.hold_minutes as u64
+            },
+            // 压单的等 `announce_hall_entries` 到期放行；没压的同一 tick 就播。
+            hall_announced: false,
             picked_up_at_min: None,
             delivered_at_min: None,
             fee,
@@ -1372,6 +1398,7 @@ impl World {
             claim_window_secs: self.cfg.claim_window_secs,
             dispatch_radius_km: self.cfg.dispatch_radius_km,
             recommend_percent: self.cfg.recommend_percent,
+            hold_minutes: self.cfg.hold_minutes,
             allow_speeding: self.cfg.allow_speeding,
             allow_unrestricted: self.cfg.allow_unrestricted,
             allow_rider_violation: self.cfg.allow_rider_violation,
@@ -2478,5 +2505,107 @@ mod tests {
         ]);
 
         assert!(w.riders.iter().all(|r| r.episodes().is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    //! 压单（`SimConfig::hold_minutes`）的验收项。
+
+    use crate::sim::scheduler::ClaimError;
+    use crate::sim::world::World;
+    use crate::sim::{RiderId, config::SimConfig, geo::LatLng, scheduler};
+
+    /// 出一单，并把取货点钉在骑手脚下——这样压单判定不受派单半径干扰。
+    fn spawn_at_rider(w: &mut World, rid: RiderId) -> u32 {
+        let now = w.wall_ms;
+        let (lat, lng) = {
+            let r = w.rider(rid).expect("骑手在");
+            (r.lat, r.lng)
+        };
+        w.rider_mut(rid)
+            .expect("骑手在")
+            .report_position(LatLng::new(lat, lng), now);
+
+        let oid = w.generate_order().expect("应该能出一单");
+        {
+            let o = w.order_mut(oid).expect("刚生成的单在");
+            o.merchant_lat = lat;
+            o.merchant_lng = lng;
+        }
+        oid
+    }
+
+    #[test]
+    fn zero_hold_means_visible_immediately() {
+        // 默认值必须是 0：老配置没有这个字段，行为得和以前一模一样。
+        assert_eq!(SimConfig::default().hold_minutes, 0);
+        let mut w = World::new_for_test(SimConfig::default(), 31);
+        let rid = w.riders[0].id;
+        scheduler::set_online(&mut w, rid, true).expect("上线");
+        let oid = spawn_at_rider(&mut w, rid);
+
+        let o = w.order(oid).expect("单在");
+        assert_eq!(o.hall_hold_until_min, 0);
+        assert!(!o.is_held(w.elapsed_min), "0 = 不压单，生成即可见");
+        assert_eq!(
+            o.claim_deadline_min,
+            o.created_at_min + w.cfg.claim_window_ticks() as u64
+        );
+        assert!(
+            scheduler::try_claim(&mut w, oid, rid).is_ok(),
+            "不压单时应当立刻能抢"
+        );
+    }
+
+    #[test]
+    fn hold_pushes_hall_entry_and_claim_deadline() {
+        let cfg = SimConfig {
+            hold_minutes: 3,
+            ..Default::default()
+        };
+        let mut w = World::new_for_test(cfg, 32);
+        let created = w.elapsed_min;
+        let oid = w.generate_order().expect("出一单");
+        let o = w.order(oid).expect("单在");
+
+        assert_eq!(
+            o.hall_hold_until_min,
+            created + 3,
+            "压单到期时刻 = 生成 + 时长"
+        );
+        assert_eq!(o.visible_at_min(), created + 3);
+        assert!(o.is_held(created), "刚生成时在压单期");
+        assert!(o.is_held(created + 2), "第 3 分钟之前仍压着");
+        assert!(!o.is_held(created + 3), "到点即放行（闭区间）");
+        // 抢单截止必须跟着顺延，否则压 3 分钟 + 3 分钟窗口 = 一进大厅就过期。
+        assert_eq!(
+            o.claim_deadline_min,
+            created + 3 + w.cfg.claim_window_ticks() as u64
+        );
+    }
+
+    #[test]
+    fn held_order_cannot_be_claimed() {
+        let cfg = SimConfig {
+            hold_minutes: 5,
+            ..Default::default()
+        };
+        let mut w = World::new_for_test(cfg, 33);
+        let rid = w.riders[0].id;
+        scheduler::set_online(&mut w, rid, true).expect("上线");
+        let oid = spawn_at_rider(&mut w, rid);
+
+        // 就算绕过大厅直接调接口，也必须挡住。
+        let err = scheduler::try_claim(&mut w, oid, rid).expect_err("压单期不该能抢");
+        assert_eq!(err, ClaimError::Held);
+        assert_eq!(ClaimError::Held.code(), "ORDER_HELD");
+
+        // 到期后同一张单可以正常抢走。
+        w.elapsed_min += 5;
+        assert!(
+            scheduler::try_claim(&mut w, oid, rid).is_ok(),
+            "压单到期后应当能抢"
+        );
     }
 }

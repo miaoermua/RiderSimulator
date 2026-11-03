@@ -97,6 +97,12 @@ pub fn tick(world: &mut World, mut input: TickInput) -> Vec<SimEvent> {
 
     // 3. 生成新单（在线骑手越多，单越多）
     spawn_orders(world, &mut events);
+    // 3.5 压单到期 → 放出来并补一次广播。
+    //
+    // 放在 spawn 紧后面：同一 tick 里新生成、又没被压的单也会走到这里，
+    // 于是「生成即可见」和「压到期才可见」共用同一条广播路径，
+    // 不会出现两条口径（一条播、一条不播）。
+    announce_hall_entries(world, &mut events);
 
     // 4. 抢单窗口过期的单：加价回大厅；重投用尽就强制塞给最近的骑手。
     //
@@ -162,15 +168,40 @@ fn spawn_orders(world: &mut World, events: &mut Vec<SimEvent>) {
         return;
     }
     let n = (online / 2).clamp(1, 3);
+    // 生成了不等于能看见：压单的单还要在后台待一会儿。
+    // 广播统一交给 `announce_hall_entries`，生成路径和到期路径共用一个出口。
+    let _ = world.generate_order_batch(n);
+    let _ = events;
+}
+
+/// 把「允许进大厅」的待抢单放进大厅，并对每张**首次可见**的单广播一次。
+///
+/// 两类单会在这里被放行：
+/// - 没压单的（`hall_hold_until_min == 0`）——生成当 tick 就播；
+/// - 压单到期的——`elapsed_min` 走到 `hall_hold_until_min` 那一刻播。
+///
+/// 去重靠 `hall_announced`：一张单一辈子只该「叮」一声。
+/// 没有这个标记，压 3 分钟的单会在生成时播一次、到期时再播一次，
+/// 骑手会听到两声、看到两个弹窗，而大厅里其实只有一张单。
+fn announce_hall_entries(world: &mut World, events: &mut Vec<SimEvent>) {
+    let now = world.elapsed_min;
     let window_ms = world.cfg.claim_window_secs as u64 * 1000;
-    for id in world.generate_order_batch(n) {
-        if let Some(order) = world.order(id) {
-            events.push(SimEvent::OrderBroadcast {
-                order: Box::new(order.clone()),
-                window_ms,
-                expires_in_ms: window_ms,
-            });
-        }
+    let ready: Vec<OrderId> = world
+        .orders
+        .iter()
+        .filter(|o| o.status == OrderStatus::Pending && !o.hall_announced && !o.is_held(now))
+        .map(|o| o.id)
+        .collect();
+    for id in ready {
+        let Some(order) = world.order_mut(id) else {
+            continue;
+        };
+        order.hall_announced = true;
+        events.push(SimEvent::OrderBroadcast {
+            order: Box::new(order.clone()),
+            window_ms,
+            expires_in_ms: window_ms,
+        });
     }
 }
 

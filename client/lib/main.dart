@@ -8,6 +8,7 @@ import 'game_state.dart';
 import 'location_service.dart';
 import 'screens/login_page.dart';
 import 'screens/rider_home.dart';
+import 'widgets/app_toast.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -61,12 +62,21 @@ class _RiderAppState extends State<RiderApp> {
     };
     client.onAuthError = (reason) {
       if (!mounted) return;
+      // toast 立刻弹一次：登录页的红色横幅要等重绘、还要在滚动区里找，
+      // 而骑手点完「进入」那一刻眼睛还在按钮附近。两条并存，不互相替代。
+      showAppToast('登录失败：$reason', bad: true);
       // 退回登录页，并把服务端给的原因留在那儿。
       setState(() {
         _entered = false;
         _welcomed = false;
         _loginError = reason;
       });
+    };
+    // 超时只在每次中断时报一次（GameClient 内部已去重），
+    // 所以这里不用再判断——重连期间的循环不会刷屏。
+    client.onConnectTimeout = (why) {
+      if (!mounted) return;
+      showAppToast(why, bad: true);
     };
 
     client.connect(
@@ -98,6 +108,20 @@ class _RiderAppState extends State<RiderApp> {
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1976D2)),
         useMaterial3: true,
       ),
+      // 暗色主题：同一个种子色，`brightness: dark` 让 Material 3 自己
+      // 摊出整套暗色表面阶梯（surface / surfaceContainer / outline…），
+      // 不手写第二套颜色。
+      //
+      // `themeMode: system` = 跟随系统设置。骑手在夜里跑单，系统切到深色
+      // 时这里不该还是一块白屏；反过来白天也不该强制暗下去。
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1976D2),
+          brightness: Brightness.dark,
+        ),
+        useMaterial3: true,
+      ),
+      themeMode: ThemeMode.system,
       home: (_entered && _welcomed)
           ? RiderHomePage(state: _state, client: _client!)
           : LoginPage(onEnter: _enter, error: _loginError),

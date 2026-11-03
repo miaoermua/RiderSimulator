@@ -4,7 +4,6 @@ import {
   App as AntApp,
   AutoComplete,
   Button,
-  Divider,
   Empty,
   Input,
   InputNumber,
@@ -14,6 +13,7 @@ import {
   Space,
   Switch,
   Typography,
+  theme,
 } from "antd";
 import { COORD_LABEL, WEATHERS } from "../const";
 import { useIsControl, useStore } from "../hooks";
@@ -144,102 +144,6 @@ export function SettingsPanel() {
         />
       )}
 
-      <PanelHeading>显示</PanelHeading>
-      <Row label="地图坐标系" hint="切换后底图跟着换：GCJ-02 用高德，WGS-84 用 OpenStreetMap">
-        <Segmented
-          disabled={!isControl}
-          value={c.coord_system ?? "gcj02"}
-          options={[
-            { label: "GCJ-02", value: "gcj02" },
-            { label: "WGS-84", value: "wgs84" },
-          ]}
-          onChange={(v) => store.send("set_config", { coord_system: v as CoordSystem })}
-        />
-      </Row>
-      <Row label="坐标系说明">
-        <Typography.Text type="secondary">{COORD_LABEL[c.coord_system ?? "gcj02"]}</Typography.Text>
-      </Row>
-
-      <PanelHeading>AI</PanelHeading>
-      <Row label="AI 骑手数量" hint="0~8；减少时手上有单的先跑完">
-        <Space>
-          <InputNumber
-            min={0}
-            max={8}
-            disabled={!isControl}
-            value={c.sim_rider_count}
-            onChange={(v) => v != null && store.send("set_config", { sim_rider_count: v })}
-          />
-          <Button
-            disabled={!isControl || c.sim_rider_count >= 8}
-            onClick={() =>
-              store.send("set_config", { sim_rider_count: Math.min(8, c.sim_rider_count + 1) })
-            }
-          >
-            ＋ 加一个
-          </Button>
-        </Space>
-      </Row>
-      <Row
-        label="算法每骑手上限"
-        hint="同一轮里一个 AI 骑手最多吃几单；1 = 一轮一单"
-      >
-        <InputNumber
-          min={1}
-          max={3}
-          disabled={!isControl}
-          value={c.merge_max_per_rider}
-          onChange={(v) => v != null && store.send("set_config", { merge_max_per_rider: v })}
-        />
-      </Row>
-      <Row
-        label="单店未完成上限"
-        hint="同一家店同时压着几单未完成；0 = 不限。压太多谁也合不成"
-      >
-        <InputNumber
-          min={0}
-          max={6}
-          disabled={!isControl}
-          value={c.merge_merchant_cap}
-          onChange={(v) => v != null && store.send("set_config", { merge_merchant_cap: v })}
-        />
-      </Row>
-      <Row
-        label="凑单窗口"
-        hint="在店等餐的骑手愿为同店新单多等几分钟；0 = 不等，直接按原计划走"
-      >
-        <InputNumber
-          min={0}
-          max={10}
-          disabled={!isControl}
-          value={c.merge_wait_min}
-          onChange={(v) => v != null && store.send("set_config", { merge_wait_min: v })}
-        />
-      </Row>
-      <Row
-        label="LLM 战术大脑"
-        hint={
-          info
-            ? `今日调用 ${info.brain_calls_today ?? 0}/${info.brain_max_calls_per_day ?? "-"}${
-                info.brain_note ? ` · ${info.brain_note}` : ""
-              }`
-            : "无 Key 时自动退回算法"
-        }
-      >
-        <Switch
-          checked={llmEnabled}
-          disabled={!isControl}
-          onChange={(v) => store.send("set_llm_enabled", { enabled: v })}
-        />
-      </Row>
-      <SwitchRow
-        label="AI 批量调度"
-        hint="算法统一给 AI 骑手派单；关掉后 AI 只抢单"
-        value={c.ai_batch_enabled}
-        disabled={!isControl}
-        onChange={(v) => store.send("set_config", { ai_batch_enabled: v })}
-      />
-
       <PanelHeading>世界</PanelHeading>
       <Row label="天气">
         <Select
@@ -260,6 +164,21 @@ export function SettingsPanel() {
       </Row>
       <Row label="世界种子">
         <Typography.Text type="secondary">{c.seed}</Typography.Text>
+      </Row>
+      <SubGroup title="显示" />
+      <Row label="地图坐标系" hint="切换后底图跟着换：GCJ-02 用高德，WGS-84 用 OpenStreetMap">
+        <Segmented
+          disabled={!isControl}
+          value={c.coord_system ?? "gcj02"}
+          options={[
+            { label: "GCJ-02", value: "gcj02" },
+            { label: "WGS-84", value: "wgs84" },
+          ]}
+          onChange={(v) => store.send("set_config", { coord_system: v as CoordSystem })}
+        />
+      </Row>
+      <Row label="坐标系说明">
+        <Typography.Text type="secondary">{COORD_LABEL[c.coord_system ?? "gcj02"]}</Typography.Text>
       </Row>
 
       {/* 单价的账要能对得起来：给的（起步 + 里程 + 加成）、乘的（高峰）、
@@ -322,7 +241,8 @@ export function SettingsPanel() {
         </Typography.Text>
       </Row>
 
-      <PanelHeading>规则</PanelHeading>
+      <PanelHeading>平台设置</PanelHeading>
+      <SubGroup title="派单范围" />
       {/* 派单范围：圆心是骑手**当前有效定位**，判的是「骑手 → 订单取货点」。
           等于半径算通过、超过才拒；骑手没有新鲜定位时大厅直接为空。
           上下限来自服务端 `sim::dispatch`（1~500），后台这里只是把它显出来——
@@ -354,6 +274,24 @@ export function SettingsPanel() {
           onChange={(v) => v != null && store.send("set_config", { recommend_percent: v })}
         />
       </Row>
+      {/* 压单：新单先在后台压一会儿再进大厅，等同一带的单攒到能合并。
+          代价是骑手等得更久，收益是合并后单均成本更低（单价被摊薄）。
+          0 = 关闭。上限 60 分钟，再长就会先超时再上市。 */}
+      <Row
+        label="压单时长（分钟）"
+        hint="新单先在后台压这么久再进大厅，等合并单一起送；0 = 不压单。改配置只影响新单"
+      >
+        <InputNumber
+          min={0}
+          max={60}
+          step={1}
+          addonAfter="分"
+          disabled={!isControl}
+          value={c.hold_minutes}
+          onChange={(v) => v != null && store.send("set_config", { hold_minutes: v })}
+        />
+      </Row>
+      <SubGroup title="抢单与背单" />
       <Row label="抢单窗口（秒）">
         <InputNumber
           min={1}
@@ -372,6 +310,13 @@ export function SettingsPanel() {
           onChange={(v) => v != null && store.send("set_config", { backorder_max: v })}
         />
       </Row>
+      <SwitchRow
+        label="允许背单"
+        hint="顺路时可以同时揣多单"
+        value={c.backorder_enabled}
+        disabled={!isControl}
+        onChange={(v) => store.send("set_config", { backorder_enabled: v })}
+      />
       <Row label="每日拒单上限" hint="0 = 不限；拒完额度后系统塞来的指派单也拒不掉">
         <InputNumber
           min={0}
@@ -381,6 +326,7 @@ export function SettingsPanel() {
           onChange={(v) => store.send("set_config", { max_rejects_per_day: Math.max(0, v ?? 0) })}
         />
       </Row>
+      <SubGroup title="骑行与到店" />
       <SwitchRow
         label="允许超速"
         hint="骑手可切到 45km/h 档"
@@ -415,10 +361,89 @@ export function SettingsPanel() {
           onChange={(v) => v != null && store.send("set_config", { arrive_radius_m: v })}
         />
       </Row>
+      <SubGroup title="抽成策略" />
+      <SwitchRow
+        label="歧视性抽水"
+        hint="按骑手画像差别抽成"
+        value={c.discriminative_commission}
+        disabled={!isControl}
+        onChange={(v) => store.send("set_config", { discriminative_commission: v })}
+      />
+      <SwitchRow
+        label="给骑手显示期望值"
+        value={c.show_expected_value}
+        disabled={!isControl}
+        onChange={(v) => store.send("set_config", { show_expected_value: v })}
+      />
+
+      <PanelHeading>算法决策</PanelHeading>
+      <SubGroup title="派单算法" />
+      <Row label="AI 骑手数量" hint="0~8；减少时手上有单的先跑完">
+        <Space>
+          <InputNumber
+            min={0}
+            max={8}
+            disabled={!isControl}
+            value={c.sim_rider_count}
+            onChange={(v) => v != null && store.send("set_config", { sim_rider_count: v })}
+          />
+          <Button
+            disabled={!isControl || c.sim_rider_count >= 8}
+            onClick={() =>
+              store.send("set_config", { sim_rider_count: Math.min(8, c.sim_rider_count + 1) })
+            }
+          >
+            ＋ 加一个
+          </Button>
+        </Space>
+      </Row>
+      <Row
+        label="算法每骑手上限"
+        hint="同一轮里一个 AI 骑手最多吃几单；1 = 一轮一单"
+      >
+        <InputNumber
+          min={1}
+          max={3}
+          disabled={!isControl}
+          value={c.merge_max_per_rider}
+          onChange={(v) => v != null && store.send("set_config", { merge_max_per_rider: v })}
+        />
+      </Row>
+      <Row
+        label="单店未完成上限"
+        hint="同一家店同时压着几单未完成；0 = 不限。压太多谁也合不成"
+      >
+        <InputNumber
+          min={0}
+          max={6}
+          disabled={!isControl}
+          value={c.merge_merchant_cap}
+          onChange={(v) => v != null && store.send("set_config", { merge_merchant_cap: v })}
+        />
+      </Row>
+      <Row
+        label="凑单窗口"
+        hint="在店等餐的骑手愿为同店新单多等几分钟；0 = 不等，直接按原计划走"
+      >
+        <InputNumber
+          min={0}
+          max={10}
+          disabled={!isControl}
+          value={c.merge_wait_min}
+          onChange={(v) => v != null && store.send("set_config", { merge_wait_min: v })}
+        />
+      </Row>
+      <SwitchRow
+        label="AI 批量调度"
+        hint="算法统一给 AI 骑手派单；关掉后 AI 只抢单"
+        value={c.ai_batch_enabled}
+        disabled={!isControl}
+        onChange={(v) => store.send("set_config", { ai_batch_enabled: v })}
+      />
 
       {/* 事故率：档位基准率（0.5% / 4% / 22%）是文档定死的，倍率只管手感。
           默认 1.0 = 设计值，嫌吵就往左拉。 */}
-      <PanelHeading>事故</PanelHeading>
+      <SubGroup title="事故" />
       <SwitchRow
         label="骑手会出事故"
         hint="关掉就完全不掷事故（演示 / 排查用）"
@@ -443,7 +468,7 @@ export function SettingsPanel() {
       </Row>
 
       {/* 情绪：低到 lazy_below 之下才开始懒——挑单（门槛上浮）+ 磨洋工（速度打折）。 */}
-      <PanelHeading>情绪</PanelHeading>
+      <SubGroup title="情绪" />
       <SwitchRow
         label="骑手有情绪"
         hint="罚款、超时、在线久了都掉；收工和日结回血。情绪低就变懒"
@@ -464,28 +489,31 @@ export function SettingsPanel() {
         <Typography.Text type="secondary">×{c.mood_lazy_threshold_max.toFixed(2)}</Typography.Text>
       </Row>
 
-      <SwitchRow
-        label="允许背单"
-        hint="顺路时可以同时揣多单"
-        value={c.backorder_enabled}
-        disabled={!isControl}
-        onChange={(v) => store.send("set_config", { backorder_enabled: v })}
-      />
-      <SwitchRow
-        label="歧视性抽水"
-        hint="按骑手画像差别抽成"
-        value={c.discriminative_commission}
-        disabled={!isControl}
-        onChange={(v) => store.send("set_config", { discriminative_commission: v })}
-      />
-      <SwitchRow
-        label="给骑手显示期望值"
-        value={c.show_expected_value}
-        disabled={!isControl}
-        onChange={(v) => store.send("set_config", { show_expected_value: v })}
-      />
+      {/* AI 决策：这一步会真的调用大模型，和上面纯算法的分组分开——
+          没有 Key 时它会自动退回「算法决策」，两者不是同一个开关。 */}
+      <PanelHeading>AI 决策</PanelHeading>
+      <SubGroup title="战术大脑" />
+      <Row
+        label="LLM 战术大脑"
+        hint={
+          info
+            ? `今日调用 ${info.brain_calls_today ?? 0}/${info.brain_max_calls_per_day ?? "-"}${
+                info.brain_note ? ` · ${info.brain_note}` : ""
+              }`
+            : "无 Key 时自动退回算法"
+        }
+      >
+        <Switch
+          checked={llmEnabled}
+          disabled={!isControl}
+          onChange={(v) => store.send("set_llm_enabled", { enabled: v })}
+        />
+      </Row>
+      <SubGroup title="接入配置" />
+      <LlmSection disabled={!isControl} onConfirm={modal.confirm} />
 
-      <AdvancedSection disabled={!isControl} onToast={message.info} onConfirm={modal.confirm} />
+      <PanelHeading>骑手名单</PanelHeading>
+      <RiderRosterSection disabled={!isControl} onToast={message.info} />
 
       {info?.hub && (
         <>
@@ -500,32 +528,22 @@ export function SettingsPanel() {
 }
 
 /**
- * 接入配置：骑手名单 + LLM。
+ * 骑手名单：一行一个名字，按骑手 id 顺序覆盖 AI 骑手。
  *
- * 输入框持有草稿，快照刷新时只在「未被编辑过」的情况下回填，
- * 保证每秒一次的快照不会打断输入。
+ * 从原来那个「高级」区里拆出来的——那里同时塞着骑手名单和 LLM 接入，
+ * 两件毫无关系的事共用一个组件，只能一起放在页面最底部。
+ * 拆开之后骑手名单回到自己的大类，LLM 接入跟着「AI 决策」走。
  */
-function AdvancedSection({
+function RiderRosterSection({
   disabled,
   onToast,
-  onConfirm,
 }: {
   disabled: boolean;
   onToast: (text: string) => void;
-  onConfirm: (cfg: { title: string; content: string; onOk: () => void }) => void;
 }) {
   const snap = useStore((s) => s.snap);
-  const info = useStore((s) => s.info);
-  const models = useStore((s) => s.models);
   const [names, setNames] = useState("");
   const namesDirty = useRef(false);
-  const [key, setKey] = useState("");
-  const [base, setBase] = useState("");
-  const [model, setModel] = useState("");
-  const [layerModels, setLayerModels] = useState<Record<string, string>>({});
-  const baseTouched = useRef(false);
-  const modelTouched = useRef(false);
-  const layerTouched = useRef(false);
 
   // 名单：从快照同步，用户改过就不再覆盖。
   useEffect(() => {
@@ -538,6 +556,64 @@ function AdvancedSection({
         .join("\n"),
     );
   }, [snap]);
+
+  const saveNames = () => {
+    const list = names
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.length === 0) {
+      onToast("名单是空的：至少写一个名字");
+      return;
+    }
+    store.send("set_rider_names", { names: list });
+    namesDirty.current = false;
+  };
+
+  return (
+    <Row label="AI 骑手名字" hint="一行一个，按骑手 id 顺序覆盖；空行跳过，重启后仍在" stack>
+      <Input.TextArea
+        rows={4}
+        disabled={disabled}
+        placeholder={"张三\n李四\n王五"}
+        value={names}
+        onChange={(e) => {
+          namesDirty.current = true;
+          setNames(e.target.value);
+        }}
+      />
+      <Button disabled={disabled} onClick={saveNames} style={{ marginTop: 8 }}>
+        应用名单
+      </Button>
+    </Row>
+  );
+}
+
+/**
+ * LLM 接入：Key / Base URL / 模型 / 分层模型。
+ *
+ * 从「高级」区搬到「AI 决策」下面——它本来就是 AI 决策的燃料，
+ * 放在页面最底部、和骑手名单挤在一起，找的人得先滑到底。
+ *
+ * 输入框持有草稿，快照刷新时只在「未被编辑过」的情况下回填，
+ * 保证每秒一次的快照不会打断输入。
+ */
+function LlmSection({
+  disabled,
+  onConfirm,
+}: {
+  disabled: boolean;
+  onConfirm: (cfg: { title: string; content: string; onOk: () => void }) => void;
+}) {
+  const info = useStore((s) => s.info);
+  const models = useStore((s) => s.models);
+  const [key, setKey] = useState("");
+  const [base, setBase] = useState("");
+  const [model, setModel] = useState("");
+  const [layerModels, setLayerModels] = useState<Record<string, string>>({});
+  const baseTouched = useRef(false);
+  const modelTouched = useRef(false);
+  const layerTouched = useRef(false);
 
   useEffect(() => {
     if (baseTouched.current) return;
@@ -568,19 +644,6 @@ function AdvancedSection({
     .filter((m): m is typeof m & { id: string } => typeof m?.id === "string" && m.id !== "")
     .map((m) => ({ value: m.id, label: m.id }));
 
-  const saveNames = () => {
-    const list = names
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (list.length === 0) {
-      onToast("名单是空的：至少写一个名字");
-      return;
-    }
-    store.send("set_rider_names", { names: list });
-    namesDirty.current = false;
-  };
-
   const saveLlm = () => {
     const body: Record<string, unknown> = { base_url: base.trim(), model: model.trim() };
     if (key.trim()) body.api_key = key.trim(); // 留空 = 不碰已存的 Key
@@ -594,24 +657,6 @@ function AdvancedSection({
 
   return (
     <>
-      <PanelHeading>骑手名单</PanelHeading>
-      <Row label="AI 骑手名字" hint="一行一个，按骑手 id 顺序覆盖；空行跳过，重启后仍在" stack>
-        <Input.TextArea
-          rows={4}
-          disabled={disabled}
-          placeholder={"张三\n李四\n王五"}
-          value={names}
-          onChange={(e) => {
-            namesDirty.current = true;
-            setNames(e.target.value);
-          }}
-        />
-        <Button disabled={disabled} onClick={saveNames} style={{ marginTop: 8 }}>
-          应用名单
-        </Button>
-      </Row>
-
-      <PanelHeading>LLM 接入</PanelHeading>
       <Row
         label="API Key"
         hint={info?.llm_configured ? `已配置（${info.llm_model || "?"}）` : "未配置：填一个 Key 才能用 LLM 大脑"}
@@ -705,11 +750,35 @@ function AdvancedSection({
           清除 Key
         </Button>
       </Space>
-      <Divider style={{ margin: "16px 0 8px" }} />{/* 接入配置与运行参数分段 */}
     </>
   );
 }
 
+
+/**
+ * 组内子标题。
+ *
+ * 和 `PanelHeading`（大类标题，16px/600）差一档：13px、次级色、上边距更小。
+ * 用途是「算法决策」下面再切出「事故」「情绪」两小节——子项如果也用
+ * 大类标题，读者会以为它们和「平台设置」是同一层级的独立分组，
+ * 于是"情绪到底属于谁"这个问题又回来了。
+ */
+function SubGroup({ title }: { title: string }) {
+  const { token } = theme.useToken();
+  return (
+    <div
+      style={{
+        marginTop: 16,
+        marginBottom: 2,
+        fontSize: 13,
+        fontWeight: 600,
+        color: token.colorTextTertiary,
+      }}
+    >
+      {title}
+    </div>
+  );
+}
 
 function Row({
   label,

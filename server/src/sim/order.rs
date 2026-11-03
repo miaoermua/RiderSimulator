@@ -129,6 +129,24 @@ pub struct Order {
     pub created_at_min: u64,
     /// 抢单窗口截止（tick 数换算，见 SimConfig::claim_window_ticks）。
     pub claim_deadline_min: u64,
+    /// 压单到期时刻（模拟分钟）。`0` = 没有压单，生成即可见。
+    ///
+    /// 「压单」是平台侧的蓄单动作：订单生成后先在后台压一会儿，
+    /// 不进大厅也不参与抢单，等这一带的单攒到能合并了再一起放出来。
+    /// 目的有两个：让骑手一次取多单（合并配送），以及把这些单的
+    /// 单价压到合并后的水平（单均成本更低）。
+    ///
+    /// 到期时间在**生成时**按当时的 `SimConfig::hold_minutes` 落定，
+    /// 之后改配置只影响新单——否则管理员一改参数，已经在压的单会
+    /// 突然跳进大厅或者倒回去继续压，骑手看到的是「单凭空出现/消失」。
+    #[serde(default)]
+    pub hall_hold_until_min: u64,
+    /// 是否已经向大厅广播过。
+    ///
+    /// 压单的单在到期那一刻才该「叮」一声；没有这个标记，`spawn_orders`
+    /// 会在生成时就播一次，而到期时又播一次，骑手会听到两声、看到两次弹窗。
+    #[serde(default)]
+    pub hall_announced: bool,
     pub picked_up_at_min: Option<u64>,
     pub delivered_at_min: Option<u64>,
 
@@ -184,6 +202,25 @@ impl Order {
     /// 骑手到手 = 计费规则到手 + 调度补贴（补贴不抽水）。
     pub fn takehome_cents(&self) -> i64 {
         self.fee.takehome_cents + self.surcharge_cents
+    }
+
+    /// 是否还在压单期（尚未进大厅）。
+    ///
+    /// 「压单」= 平台把新单先扣在后台一会儿，等附近攒够能合并的单再一起放出来。
+    /// 到期前这单对骑手完全不可见：大厅里没有它、也抢不到它。
+    pub fn is_held(&self, now_min: u64) -> bool {
+        self.hall_hold_until_min > 0 && now_min < self.hall_hold_until_min
+    }
+
+    /// 这单在骑手大厅里的可见时刻。
+    ///
+    /// 给界面/日志用：没压单的单可见时刻就是生成时刻。
+    pub fn visible_at_min(&self) -> u64 {
+        if self.hall_hold_until_min > 0 {
+            self.hall_hold_until_min
+        } else {
+            self.created_at_min
+        }
     }
 
     /// 是否超过承诺送达时间（含背单缓冲）。
@@ -260,6 +297,9 @@ mod tests {
             customer_walk_difficulty: 0,
             created_at_min: 100,
             claim_deadline_min: 103,
+            // 测试夹具默认不压单：生成即可见、立即广播。
+            hall_hold_until_min: 0,
+            hall_announced: true,
             picked_up_at_min: None,
             delivered_at_min: None,
             fee: FeeBreakdown::default(),

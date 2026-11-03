@@ -269,7 +269,7 @@ class SettingsPage extends StatelessWidget {
               _Rule('取送半径', '${cfg.arriveRadiusM} 米'),
               const Divider(height: 28),
               const _Label('关于'),
-              const _Rule('版本', '0.2.6'),
+              const _Rule('版本', '0.2.8'),
               const _Rule('客户端', '骑手端 · arm64-v8a'),
             ],
           );

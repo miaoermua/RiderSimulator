@@ -354,6 +354,21 @@ fn default_dispatch_radius_km() -> f64 {
     crate::sim::dispatch::RADIUS_DEFAULT_KM
 }
 
+/// 压单时长的上限（分钟）。
+///
+/// 60 是「一小时内必须放出来」的硬约束：再长就不是压单而是囤单了，
+/// 单子会先超时再进大厅，骑手接到手就已经是超时单。
+pub const HOLD_MINUTES_MAX: u32 = 60;
+
+/// `hold_minutes` 的 serde 默认值：**0 = 不压单**。
+///
+/// 老配置没有这个字段，行为必须和以前一模一样（生成即可见）。
+/// 想用压单就在平台设置里填分钟数——默认开着会改变所有既有对局的节奏，
+/// 而且是那种「没人要求、却悄悄变了」的改变。
+fn default_hold_minutes() -> u32 {
+    0
+}
+
 /// `recommend_percent` 的 serde 默认值：老配置没有这个字段时用 20%。
 fn default_recommend_percent() -> u32 {
     crate::sim::dispatch::RECOMMEND_PERCENT_DEFAULT
@@ -412,6 +427,16 @@ pub struct SimConfig {
     /// 刷新/重连/重启都不会让标签闪。
     #[serde(default = "default_recommend_percent")]
     pub recommend_percent: u32,
+    /// 压单时长（分钟，0~60）。**0 = 不压单**。
+    ///
+    /// 新单生成后先在后台压这么久，不进大厅、不能被抢；到期才放出来。
+    /// 用途是攒单：同一带的单攒到能合并了再一起放，骑手一次取多单，
+    /// 单均成本被摊薄——这就是「压低单价」的来源，不是改了计价公式。
+    ///
+    /// 抢单截止时间会跟着顺延同样长度（`claim_deadline_min`），
+    /// 否则压 3 分钟配上 3 分钟窗口，单子刚进大厅就过期了。
+    #[serde(default = "default_hold_minutes")]
+    pub hold_minutes: u32,
     pub allow_speeding: bool,
     pub allow_unrestricted: bool,
     /// 允许真人骑手做**违规操作**：路还没走完就点到店 / 到顾客（等价于
@@ -577,6 +602,7 @@ impl Default for SimConfig {
             // 同源，改一处即可，别在这里写第二份字面量。
             dispatch_radius_km: crate::sim::dispatch::RADIUS_DEFAULT_KM,
             recommend_percent: crate::sim::dispatch::RECOMMEND_PERCENT_DEFAULT,
+            hold_minutes: 0,
             allow_speeding: true,
             allow_unrestricted: false,
             // 默认禁止：不到位置就点「到店 / 送达」是违规操作，得由控制端显式放行。

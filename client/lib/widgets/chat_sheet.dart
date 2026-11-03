@@ -269,7 +269,9 @@ class _Bubble extends StatelessWidget {
                   : entry.at,
               style: TextStyle(
                 fontSize: 11,
-                color: entry.isCostly ? Colors.red.shade900 : Colors.black54,
+                color: entry.isCostly
+                    ? Colors.red.shade900
+                    : Theme.of(context).colorScheme.onSurfaceVariant,
               ),
             ),
           ],

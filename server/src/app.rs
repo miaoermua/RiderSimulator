@@ -1831,6 +1831,16 @@ impl App {
         {
             return Err(format!("推荐概率需在 0~100 之间，收到 {v}"));
         }
+        // 压单时长：越界同样报错。0 = 关闭，60 是上限（再长就成了囤单，
+        // 单子会在进大厅前先超时）。
+        if let Some(v) = p.hold_minutes
+            && v > crate::sim::config::HOLD_MINUTES_MAX
+        {
+            return Err(format!(
+                "压单时长需在 0~{} 分钟之间，收到 {v}",
+                crate::sim::config::HOLD_MINUTES_MAX
+            ));
+        }
         Ok(())
     }
 
@@ -2607,6 +2617,16 @@ impl App {
         {
             return Err(format!("推荐概率需在 0~100 之间，收到 {v}"));
         }
+        // 压单时长：越界同样报错。0 = 关闭，60 是上限（再长就成了囤单，
+        // 单子会在进大厅前先超时）。
+        if let Some(v) = p.hold_minutes
+            && v > crate::sim::config::HOLD_MINUTES_MAX
+        {
+            return Err(format!(
+                "压单时长需在 0~{} 分钟之间，收到 {v}",
+                crate::sim::config::HOLD_MINUTES_MAX
+            ));
+        }
 
         let cfg = &mut self.world.cfg;
         if let Some(v) = p.dispatch_radius_km {
@@ -2614,6 +2634,9 @@ impl App {
         }
         if let Some(v) = p.recommend_percent {
             cfg.recommend_percent = v;
+        }
+        if let Some(v) = p.hold_minutes {
+            cfg.hold_minutes = v;
         }
         if let Some(v) = p.claim_window_secs {
             cfg.claim_window_secs = v.clamp(1, 10);

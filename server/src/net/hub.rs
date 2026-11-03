@@ -514,8 +514,13 @@ pub fn render_snapshot(world: &World, role: Role, now_min: u64) -> Value {
             Some(me) => {
                 let radius = world.cfg.dispatch_radius_km;
                 let now_ms = world.wall_ms;
-                snap.hall
-                    .retain(|o| crate::sim::dispatch::order_in_range(me, o, radius, now_ms));
+                snap.hall.retain(|o| {
+                    // 两道并列的闸门，都过了才进大厅：
+                    // 1. 压单期的单还没「上市」，对骑手完全不可见；
+                    // 2. 取货点要在派单半径内。
+                    !o.is_held(now_min)
+                        && crate::sim::dispatch::order_in_range(me, o, radius, now_ms)
+                });
                 // 推荐/顺路只在**已通过半径**的列表上算——两者都不该绕过派单范围。
                 marks = crate::sim::dispatch::marks_for_hall(world, me, &snap.hall)
                     .into_iter()
