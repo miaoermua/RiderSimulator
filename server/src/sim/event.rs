@@ -327,6 +327,20 @@ pub enum SimEvent {
         rider_id: RiderId,
         prep_minutes: u32,
     },
+    /// 报备过的「商家出餐慢」在出餐时兑现：这单的承诺时限被延长了。
+    ///
+    /// 报备本身不发事件（它只是挂个记），**加时发生在出餐那一刻**——
+    /// 那时才知道实际等了多久。骑手端收到这条弹一次提示，控制台记一条日志。
+    OrderExtended {
+        order_id: OrderId,
+        rider_id: RiderId,
+        /// 这次补了多少分钟。
+        extra_minutes: u32,
+        /// 补完之后的承诺时限（分钟），直接给界面用，免得再算一遍。
+        promised_minutes: u32,
+        /// 触发原因，目前只有 `merchant_slow`。
+        reason: String,
+    },
     OrderDelivered {
         order_id: OrderId,
         rider_id: RiderId,

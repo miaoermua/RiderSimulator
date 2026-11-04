@@ -332,6 +332,7 @@ fn set_realtime_aligns_the_clock_and_pushes_a_frame() {
         ClientMessage::SetRealtime {
             enabled: true,
             wall_minute: Some(14 * 60 + 30),
+            tz_offset_min: None,
         },
     );
     assert!(app.world.cfg.realtime);
@@ -364,6 +365,41 @@ fn set_realtime_aligns_the_clock_and_pushes_a_frame() {
     assert!(!app.world.cfg.realtime);
     assert_eq!(app.world.cfg.tick_interval_ms(), 250);
     assert!(app.beat_reset, "切倍率档后也要重排");
+}
+
+/// 实时档的钟面必须等于**控制端本地时间**，而不是服务端的 UTC。
+///
+/// 服务端自己的时区不参与换算：容器里跑通常是 UTC，而操作者在 UTC+8，
+/// 差这 8 小时就会把晚高峰判断成凌晨，计价与出餐系数全错。
+#[test]
+fn realtime_clock_follows_the_client_timezone() {
+    let mut app = control_app();
+    let (mut ctrl, _) = hello(&mut app, 1, None);
+    drain(&mut ctrl);
+
+    send(
+        &mut app,
+        1,
+        ClientMessage::SetRealtime {
+            enabled: true,
+            wall_minute: None,
+            tz_offset_min: Some(8 * 60),
+        },
+    );
+    assert_eq!(app.clock_offset_min, Some(480), "UTC+8 要存成 480 分钟");
+
+    // 期望值现算现比：测试跨分钟边界时允许差 1 分钟，不为此抖动。
+    let expect = ((utc_minute_of_day() as i64 + 480).rem_euclid(1440)) as u32;
+    let diff = (app.world.sim_minute as i64 - expect as i64).rem_euclid(1440);
+    assert!(
+        diff <= 1 || diff == 1439,
+        "钟面应贴着 UTC+8：{diff} 分钟偏差"
+    );
+
+    // 钟表纠正只动钟面，不许碰 elapsed_min——否则在跑的单会凭空超时。
+    let before = app.world.elapsed_min;
+    app.sync_wall_clock();
+    assert_eq!(app.world.elapsed_min, before);
 }
 
 #[test]

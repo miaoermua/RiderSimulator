@@ -7,13 +7,15 @@ import '../alert_event.dart';
 import '../game_client.dart';
 import '../game_state.dart';
 import '../navigation_service.dart';
-import '../protocol.dart';
 
 /// 设置（骑手端）。
 ///
-/// 从抽屉与跑单设置里收拢过来的四样东西：
-/// **重新同步 / 重连 / 骑行模式 / 派单规则**。
+/// 从抽屉与跑单设置里收拢过来的三样东西：**连接 / 提醒 / 界面偏好**。
 /// 出勤、定位上报、地图底图仍留在「跑单设置」——那是跑单时随手要改的。
+///
+/// **骑行模式（限速档）不在这里，也不再提供。** 能不能超速是平台规则
+/// （控制台「平台设置 → 允许超速 / 允许解除限速」），不该由骑手自己挑；
+/// 手机端只显示当前生效的档位，见「当前派单规则」那一段。
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key, required this.state, required this.client});
 
@@ -147,107 +149,6 @@ class SettingsPage extends StatelessWidget {
                 },
               ),
               const Divider(height: 28),
-              const _Label('界面'),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                value: state.platformPref,
-                title: const Text('平台偏好', style: TextStyle(fontSize: 13)),
-                subtitle: const Text(
-                  '换一套首页版式：路线规划挪到「待送」右边，点开是页内地图。'
-                  '只影响你自己的界面，不改变派单范围。',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-                onChanged: state.setPlatformPref,
-              ),
-              // 只有「系统默认」一个选项时（Web / 桌面）不给点——
-              // 点开一个只有一项的选择器没有意义。
-              Builder(
-                builder: (context) {
-                  final apps = NavApp.forPlatform();
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: const Text('默认导航应用', style: TextStyle(fontSize: 13)),
-                    subtitle: const Text(
-                      '点订单上的导航图标时交给哪个地图',
-                      style: TextStyle(fontSize: 12, color: Colors.grey),
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          state.navApp.label,
-                          style: const TextStyle(fontSize: 13),
-                        ),
-                        const Icon(Icons.chevron_right, size: 18),
-                      ],
-                    ),
-                    onTap: apps.length <= 1
-                        ? null
-                        : () async {
-                            final picked = await showModalBottomSheet<NavApp>(
-                              context: context,
-                              builder: (sheetCtx) => SafeArea(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Padding(
-                                      padding:
-                                          EdgeInsets.fromLTRB(16, 14, 16, 6),
-                                      child: Text(
-                                        '默认导航应用',
-                                        style: TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                    for (final item in apps)
-                                      ListTile(
-                                        title: Text(item.label),
-                                        trailing: item == state.navApp
-                                            ? const Icon(Icons.check, size: 20)
-                                            : null,
-                                        onTap: () =>
-                                            Navigator.of(sheetCtx).pop(item),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            );
-                            if (picked != null) {
-                              await state.setNavApp(picked);
-                            }
-                          },
-                  );
-                },
-              ),
-              const Divider(height: 28),
-              const _Label('骑行模式'),
-              const SizedBox(height: 6),
-              if (me == null)
-                const Text('观战模式：没有骑手身份，不能选骑行模式。',
-                    style: TextStyle(fontSize: 12, color: Colors.grey))
-              else ...[
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final m in SpeedMode.values)
-                      ChoiceChip(
-                        label: Text(m.label),
-                        selected: me.speedMode == m,
-                        onSelected: (_) => client.setSpeedMode(m),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  '越快越省时间，但被抓/受伤的概率也越高。',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-              ],
-              const Divider(height: 28),
               const _Label('当前派单规则（控制端设定）'),
               const SizedBox(height: 4),
               _Rule('抢单窗口', '${cfg.claimWindowSecs} 秒'),
@@ -266,6 +167,14 @@ class SettingsPage extends StatelessWidget {
                       : '平峰'),
               _Rule('世界速度',
                   '×${cfg.speedMultiplier}${cfg.paused ? '（已暂停）' : ''}'),
+              // 限速档只读：能不能超速是平台规则，不是骑手自己挑的。
+              _Rule(
+                '限速档',
+                me == null
+                    ? '—'
+                    : '${me.speedMode.label} · '
+                        '${cfg.allowUnrestricted ? '平台允许解除限速' : cfg.allowSpeeding ? '平台允许超速' : '平台只允许合规'}',
+              ),
               _Rule('取送半径', '${cfg.arriveRadiusM} 米'),
               const Divider(height: 28),
               const _Label('关于'),

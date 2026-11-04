@@ -766,6 +766,13 @@ class GameState extends ChangeNotifier {
           '${reqInt(frame.payload['target_orders'])} 单）',
           kind: LogKind.money,
         );
+      case Ev.orderExtended:
+        // 报备过的「商家出餐慢」在出餐时兑现：告诉骑手补了多少。
+        note(
+          '商家出餐慢已补偿：承诺时限 +${reqInt(frame.payload['extra_minutes'])} 分钟'
+          '（现在 ${reqInt(frame.payload['promised_minutes'])} 分钟）',
+          kind: LogKind.good,
+        );
       case Ev.weatherChanged:
         _applyWeather(frame.payload);
       case Ev.configChanged:

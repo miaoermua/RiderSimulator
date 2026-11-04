@@ -217,6 +217,8 @@ pub struct ConfigView {
     pub mood_enabled: bool,
     /// 情绪见底时接单门槛最多 ×几（懒惰的力度）。
     pub mood_lazy_threshold_max: f32,
+    /// 报备加时倍率：报备过「商家出餐慢」的单，出餐时补「等餐分钟 × 这个值」。
+    pub report_slow_multiplier: f32,
     /// 下发坐标的坐标系（方案 A：内部始终 GCJ-02，这里只决定出口转换）。
     pub coord_system: CoordSystem,
 }
@@ -1095,6 +1097,7 @@ impl World {
             urge_count: 0,
             prep_minutes: None,
             prep_seconds: None,
+            slow_reported_at_min: None,
         });
         self.stats.orders_created += 1;
         Some(id)
@@ -1219,6 +1222,7 @@ impl World {
             urge_count: 0,
             prep_minutes: None,
             prep_seconds: spec.prep_seconds.map(|s| s.clamp(5, 3600)),
+            slow_reported_at_min: None,
         });
         self.stats.orders_created += 1;
         id
@@ -1432,6 +1436,7 @@ impl World {
             accident_rate_multiplier: self.cfg.accident.rate_multiplier,
             mood_enabled: self.cfg.mood.enabled,
             mood_lazy_threshold_max: self.cfg.mood.lazy_threshold_max,
+            report_slow_multiplier: self.cfg.report.slow_multiplier,
             coord_system: self.cfg.coord_system,
         }
     }

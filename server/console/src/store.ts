@@ -511,6 +511,18 @@ class ConsoleStore {
           );
         }
         if (w.snapshot) this.applySnapshot(w.snapshot);
+        // 实时档：一连上就把「本机时间 + 本机时区」推给服务端对表。
+        //
+        // 服务端自己的时区不参与换算（跑在容器里通常是 UTC），而操作者在 UTC+8；
+        // 不推这一下，服务端只能按自己的 UTC 兜底，晚上八点会被算成中午，
+        // 高峰计价与出餐系数全错。这一步是**幂等**的：本来就实时档时它只纠正钟面。
+        if (w.role === "control" && w.snapshot?.config?.realtime) {
+          this.send("set_realtime", {
+            enabled: true,
+            wall_minute: nowMinuteOfDay(),
+            tz_offset_min: tzOffsetMin(),
+          });
+        }
         break;
       }
       case "snapshot":
@@ -877,6 +889,16 @@ export function yuan(cents: number | null | undefined): string {
 export function nowMinuteOfDay(): number {
   const d = new Date();
   return d.getHours() * 60 + d.getMinutes();
+}
+
+/**
+ * 本机时区相对 UTC 的偏移（分钟，东为正；UTC+8 = 480）。
+ *
+ * `getTimezoneOffset()` 的符号与直觉相反（东八区返回 -480），所以这里取负。
+ * 服务端靠它把 `SystemTime` 的 UTC 分钟数换算成操作者的本地时间。
+ */
+export function tzOffsetMin(): number {
+  return -new Date().getTimezoneOffset();
 }
 
 export const store = new ConsoleStore();

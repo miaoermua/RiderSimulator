@@ -2,15 +2,21 @@ import { useState, type ReactNode } from "react";
 import { Menu, Modal, theme, type MenuProps } from "antd";
 import {
   GiftOutlined,
+  LineChartOutlined,
+  PartitionOutlined,
   RobotOutlined,
   SettingOutlined,
+  ShopOutlined,
   SlidersOutlined,
   UsergroupAddOutlined,
 } from "@ant-design/icons";
 import { AccessPanel } from "./AccessPanel";
 import { ActivitiesPanel } from "./ActivitiesPanel";
 import { AiPanel } from "./AiPanel";
-import { SettingsPanel } from "./SettingsPanel";
+import { AiSettingsPanel } from "./AiSettingsPanel";
+import { AlgorithmSettingsPanel } from "./AlgorithmSettingsPanel";
+import { BasicSettingsPanel } from "./BasicSettingsPanel";
+import { PlatformSettingsPanel } from "./PlatformSettingsPanel";
 
 /**
  * 控制台设置弹窗：左侧分区菜单，右侧主内容。
@@ -26,6 +32,23 @@ import { SettingsPanel } from "./SettingsPanel";
  * 后者占了一半标签宽度，却几乎不点。收进弹窗后侧栏只剩前四个，
  * 横向空间够了，也不用再滚动。
  *
+ * ## 为什么「AI 决策」和「AI 观测」是两个入口
+ *
+ * 原先把「AI 决策」（配置）塞在「运行设置」里，跟单价、限速排在同一条长滚动上：
+ * 调 AI 的人进来要先划过一整页计价，才摸得到 Key 和模型。而左侧菜单里那个
+ * 叫「AI 决策」的项其实是**决策流观测**——名字和内容对不上，是这一轮拆分的起点。
+ *
+ * 现在按"改"与"看"拆开：
+ * - **算法决策**：纯本地计算的那一半——合并派单、事故、情绪、骑手名单（`AlgorithmSettingsPanel`）；
+ * - **AI 决策**：交给大模型的那一半——战术大脑开关与接入配置（`AiSettingsPanel`）；
+ * - **AI 观测**：三层开关、预算、KPI、决策流，看它想得怎么样（`AiPanel`）；
+ * - **平台设置**：计价 / 派单范围 / 抢单与背单 / 骑行与到店 / 抽成策略 / 报备（`PlatformSettingsPanel`）；
+ * - **基础设置**：时钟与倍率 / 天气 / 世界 / 服务器，也就是"环境开关"（`BasicSettingsPanel`）。
+ *
+ * 「算法决策」与「AI 决策」为什么是两项而不是一页两段：前者永远生效、没有配额、
+ * 改完下一个 tick 就算数；后者要 Key、要联网、可能失败。摆在同一页时，
+ * 读者会以为它们互斥；分开成两项，菜单本身就说明了"这是两套不同的机制"。
+ *
  * ## 布局
  *
  * 左 208px 菜单 + 右主内容，中间一条 1px 边框分割，**不用阴影**——
@@ -38,14 +61,16 @@ import { SettingsPanel } from "./SettingsPanel";
  * 切一次刷新一次反而是想要的行为。代价是切换瞬间有一次 loading，
  * 相对"打开弹窗看到十分钟前的决策流"更划算。
  */
-type Section = "ai" | "access" | "activities" | "runtime";
+type Section = "algo" | "ai" | "observe" | "access" | "activities" | "platform" | "basic";
 
 const MENU: MenuProps["items"] = [
   {
     type: "group",
     label: "运营",
     children: [
+      { key: "algo", icon: <PartitionOutlined />, label: "算法决策" },
       { key: "ai", icon: <RobotOutlined />, label: "AI 决策" },
+      { key: "observe", icon: <LineChartOutlined />, label: "AI 观测" },
       { key: "access", icon: <UsergroupAddOutlined />, label: "骑手接入" },
       { key: "activities", icon: <GiftOutlined />, label: "平台活动" },
     ],
@@ -53,22 +78,28 @@ const MENU: MenuProps["items"] = [
   {
     type: "group",
     label: "系统",
-    children: [{ key: "runtime", icon: <SlidersOutlined />, label: "运行设置" }],
+    children: [
+      { key: "platform", icon: <ShopOutlined />, label: "平台设置" },
+      { key: "basic", icon: <SlidersOutlined />, label: "基础设置" },
+    ],
   },
 ];
 
-/** 侧栏宽度。菜单只有四项，固定值比自适应更稳，也不会随文案抖动。 */
+/** 侧栏宽度。菜单只有七项，固定值比自适应更稳，也不会随文案抖动。 */
 const NAV_W = 200;
 
 export function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { token } = theme.useToken();
-  const [section, setSection] = useState<Section>("ai");
+  const [section, setSection] = useState<Section>("algo");
 
   const panels: Record<Section, ReactNode> = {
-    ai: <AiPanel />,
+    algo: <AlgorithmSettingsPanel />,
+    ai: <AiSettingsPanel />,
+    observe: <AiPanel />,
     access: <AccessPanel />,
     activities: <ActivitiesPanel />,
-    runtime: <SettingsPanel />,
+    platform: <PlatformSettingsPanel />,
+    basic: <BasicSettingsPanel />,
   };
 
   return (

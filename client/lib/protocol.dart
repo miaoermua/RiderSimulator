@@ -25,6 +25,9 @@ abstract final class Msg {
   /// 确认收下系统指派来的单（指派单在点「接受」之前一直挂着待确认标记）。
   static const acceptAssign = 'accept_assign';
   static const urge = 'urge';
+
+  /// 报备（目前只有「商家出餐慢」）。报备不含加时，加时在出餐那一刻结算。
+  static const reportIncident = 'report_incident';
   static const arriveShop = 'arrive_shop';
   static const arriveCustomer = 'arrive_customer';
   static const deliver = 'deliver';
@@ -63,6 +66,9 @@ abstract final class Ev {
   /// 拒掉了一张待确认的指派单。只推给本人与控制端。
   static const assignRejected = 'assign_rejected';
   static const orderPickedUp = 'order_picked_up';
+
+  /// 报备过的「商家出餐慢」在出餐时兑现：这单的承诺时限被延长了。
+  static const orderExtended = 'order_extended';
   static const orderDelivered = 'order_delivered';
   static const riderStateChanged = 'rider_state_changed';
   static const riderFinance = 'rider_finance';

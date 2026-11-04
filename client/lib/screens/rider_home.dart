@@ -745,10 +745,12 @@ class _OrderList extends StatelessWidget {
       );
 }
 
-/// 底部工具栏：跑单设置与路线规划各占两成，刷新占六成。
+/// 底部工具栏：跑单设置与路线规划各占两成，刷新占余下的七成左右。
 ///
 /// 前两个是低频操作，做小：图标在上、文字在下、不带边框；
-/// 刷新是跑单时一直想按的，做大，单手拇指好够。
+/// 刷新是跑单时一直想按的，做大，单手拇指好够。刷新再往左多占一份
+/// （6 → 9）：它是唯一一个「点了立刻要结果」的按钮，左边两格让出来的
+/// 宽度全给了它，拇指从屏幕中段往右下扫过去更容易命中。
 ///
 /// 公开（而不是 `_BottomTools`）只是为了**布局测试能单独 pump 它**——
 /// 整个首页挂着定时器和连接状态，为了量一次按钮宽度去 pump 全页太重。
@@ -850,7 +852,7 @@ class BottomToolsState extends State<BottomTools> {
           const SizedBox(width: 8),
           // 刷新按钮。平台偏好开启时它让出一截：
           //
-          // - `flex` 6 → 5：剩余宽度里少分一份，按钮本身变窄；
+          // - `flex` 9 → 8：剩余宽度里少分一份，按钮本身变窄；
           // - 右侧再补 20px 留白：右边缘向左收，不至于顶到屏幕最右边——
           //   那一带是拇指回勾最容易误触的地方，而且上方 TabBar 右侧还挂着
           //   路线规划图标，底栏右边缘留白能跟它形成一条视觉竖线。
@@ -858,7 +860,7 @@ class BottomToolsState extends State<BottomTools> {
           // 只动宽度分配，不动高度、不改字号、不缩小图标：
           // 触控面积仍然是一整条 46 高的按钮，比原来只窄一点点。
           Expanded(
-            flex: widget.state.platformPref ? 5 : 6,
+            flex: widget.state.platformPref ? 8 : 9,
             child: FilledButton.tonal(
               onPressed: _busy ? null : _refresh,
               style: FilledButton.styleFrom(

@@ -346,6 +346,48 @@ impl Default for MoodRules {
     }
 }
 
+/// 报备规则（骑手「报备 → 商家出餐慢」）。
+///
+/// 报备之后，**出餐那一刻**按实际等餐时长给这单补时限：等得越久补得越多，
+/// 具体补多少由平台配倍率。设计意图是「骑手不替商家的锅挨罚」——
+/// 等餐超时本身已经有罚单（`fine.wait_timeout_cents`），再叠一个超时赔付
+/// 就是同一件事罚两次。
+///
+/// 倍率 1.0 = 等多久补多久（等额补偿）；大于 1 = 额外安抚。
+/// 只加时限，不改钱：加时不是补贴，补贴走重投那套。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ReportRules {
+    /// 报备加时倍率：补的分钟数 = 实际等餐分钟 × 这个值。
+    pub slow_multiplier: f32,
+}
+
+impl Default for ReportRules {
+    fn default() -> Self {
+        // 1.5 的由来：等 20 分钟补 30 分钟，能把「商场顶层店 + 高峰」那种
+        // 注定超时的单救回来；设 1.0 只是等额补偿，骑手仍会为延误背锅。
+        Self {
+            slow_multiplier: 1.5,
+        }
+    }
+}
+
+/// 报备加时倍率的合法区间（控制端可调）。
+///
+/// 上限 5.0：再高就等于「报备一下必然不超时」，报备从申诉变成作弊。
+/// 下限 1.0：低于 1 等于报备反而扣时，没人会点。
+pub const REPORT_SLOW_MULTIPLIER_RANGE: (f32, f32) = (1.0, 5.0);
+
+impl ReportRules {
+    /// 等餐 `waited_min` 分钟时该补多少分钟（至少 0）。
+    pub fn extension_for(&self, waited_min: u32) -> u32 {
+        let k = self.slow_multiplier.clamp(
+            REPORT_SLOW_MULTIPLIER_RANGE.0,
+            REPORT_SLOW_MULTIPLIER_RANGE.1,
+        );
+        (waited_min as f32 * k).round() as u32
+    }
+}
+
 /// `dispatch_radius_km` 的 serde 默认值。
 ///
 /// 单独一个函数是因为 `#[serde(default = "...")]` 只认函数路径，不认关联常量。
@@ -394,6 +436,9 @@ pub struct SimConfig {
     /// 情绪规则（情绪低 → 变懒）。
     #[serde(default)]
     pub mood: MoodRules,
+    /// 报备规则（「商家出餐慢」报备后的加时倍率）。
+    #[serde(default)]
+    pub report: ReportRules,
     /// 步行规则（商场单 / 高层送货的时间成本）。
     #[serde(default)]
     pub walk: WalkRules,
@@ -592,6 +637,7 @@ impl Default for SimConfig {
             },
             accident: AccidentRules::default(),
             mood: MoodRules::default(),
+            report: ReportRules::default(),
             walk: WalkRules::default(),
             commission_rate: 0.0,
             commission_on_rain_bonus: false,

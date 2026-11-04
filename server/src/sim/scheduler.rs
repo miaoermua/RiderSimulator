@@ -1146,6 +1146,37 @@ pub fn reject_order(
 }
 
 /// 催单：有概率被拒，扣评分。
+/// 报备「商家出餐慢」。
+///
+/// **只挂记，不加时。** 加时发生在出餐那一刻（见 `tick::finish_waiting`）：
+/// 只有那时才知道到底等了多久；报备瞬间就加时，骑手会学会「到店先点一下」，
+/// 等于白送时限。
+///
+/// 前置条件与催单一致：人必须已经在店里等餐（`Phase::WaitingFood`）。
+/// 还在路上就报「出餐慢」，多半是自己没到，报了也不算数。
+///
+/// 重复报备是幂等的：保留第一次的时刻，不叠加。
+pub fn report_slow(
+    world: &mut World,
+    rider_id: RiderId,
+    order_id: OrderId,
+) -> Result<Vec<SimEvent>, ClaimError> {
+    {
+        let rider = world.rider(rider_id).ok_or(ClaimError::RiderNotFound)?;
+        if rider.held_phase(order_id) != Some(Phase::WaitingFood) {
+            return Err(ClaimError::WrongPhase);
+        }
+    }
+    let now = world.elapsed_min;
+    if let Some(order) = world.order_mut(order_id)
+        && order.slow_reported_at_min.is_none()
+    {
+        order.slow_reported_at_min = Some(now);
+    }
+    // 报备本身不广播：它不改任何对外可见的状态，加时那刻才发 `OrderExtended`。
+    Ok(Vec::new())
+}
+
 pub fn urge_order(
     world: &mut World,
     rider_id: RiderId,

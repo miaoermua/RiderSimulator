@@ -86,8 +86,30 @@
       "comment": "预设话术。文本由服务端按枚举补全（ChatPreset::text），客户端只传枚举名——骑手说了什么永远可审计。"
     },
 
+    {
+      "type": "report_incident",
+      "roles": ["rider"],
+      "fields": { "order_id": "u32", "kind": "merchant_slow" },
+      "comment": "报备。目前只有 merchant_slow（商家出餐慢）：只在店里等餐（WaitingFood）时可报，重复报备幂等。报备不当场加时，出餐那一刻按实际等餐分钟 × config.report_slow_multiplier 补承诺时限，并广播 order_extended。"
+    },
     { "type": "set_paused", "roles": ["control"], "fields": { "paused": "bool" } },
     { "type": "set_speed_multiplier", "roles": ["control"], "fields": { "multiplier": "u32 (1|2|4|8|10|60)" } },
+    {
+      "type": "set_realtime",
+      "roles": ["control"],
+      "fields": {
+        "enabled": "bool",
+        "wall_minute": "u32? (0..1439)",
+        "tz_offset_min": "i32?（分钟，东为正；UTC+8 = 480）"
+      },
+      "comment": "实时档：钟面直接等于控制端本机墙钟——服务端按 tz_offset_min 从 SystemTime 换算出本地分钟数，并每秒对表一次（不再用会漂的累加器）。高峰计价、出餐、时段判定都用这个钟面。不传 tz_offset_min 时退回 wall_minute，再缺就用 UTC 兜底。"
+    },
+    {
+      "type": "stop_server",
+      "roles": ["control"],
+      "fields": {},
+      "comment": "停掉服务进程（控制台「基础设置 → 停止服务器」）。先回执 {stopping:true}，再走与 Ctrl-C 完全相同的收尾路径：停止接收新连接 → 主循环 final_flush 落库 → 退出。不是硬切，重启需要回到终端重新运行。"
+    },
     {
       "type": "set_weather",
       "roles": ["control"],
@@ -150,6 +172,11 @@
         "comment": "订单彻底流单。抢单超窗或骑手取消都不会直接流单——订单会加价重回大厅（记在 redispatch_count / surcharge_cents 上），重投满 max_redispatch_attempts 次才发这个事件。"
       },
       "order_picked_up": { "audience": "public", "payload": "{ order_id, rider_id, prep_minutes }" },
+      "order_extended": {
+        "audience": "public",
+        "payload": "{ order_id, rider_id, extra_minutes, promised_minutes, reason }",
+        "comment": "报备过「商家出餐慢」的单在出餐那一刻兑现加时：按实际等餐分钟 × config.report_slow_multiplier 补承诺时限。报备本身不发事件。"
+      },
       "order_delivered": { "audience": "public", "payload": "{ order_id, rider_id, rider_name, late, takehome_cents, hourly_wage_cents }" },
       "rider_state_changed": {
         "audience": "public (本人/控制端会升级为含收入字段的版本)",

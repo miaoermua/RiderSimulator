@@ -174,8 +174,24 @@ WS 侧的控制端令牌写在 `hello` 消息里：`hello.token = "control:<令�
 | 角色 | `rider` / `control` / `spectator`，按角色过滤下发 |
 | 登录二维码 | `ridersim://login?host=&port=&name=&password=`，权威实现 `server/src/net/join.rs`，客户端解析 `client/lib/login_link.dart` |
 
-`ClientMessage` 共 36 个变体、`SimEvent` 共 23 个变体；`packages/protocol.json` 只
-分别记录了 23 与 17 个，差额清单见 `docs/实现现状.md` §四。
+`ClientMessage` 共 38 个变体、`SimEvent` 共 24 个变体；`packages/protocol.json` 只
+分别记录了 26 与 18 个，差额清单见 `docs/实现现状.md` §四。
+
+`report_incident`（仅 `rider`，2026-11-04 新增）是订单报备的唯一入口，目前只有
+`kind = "merchant_slow"`：只在店里等餐（`Phase::WaitingFood`）时可报，重复报备幂等。
+**报备不当场加时**——服务端只在订单上挂 `slow_reported_at_min`，出餐那一刻
+（`tick::finish_waiting`）按「实际等餐分钟 × `config.report_slow_multiplier`」补承诺时限，
+并广播 `order_extended`。倍率在控制台「平台设置 → 报备」调，合法区间 1.0~5.0。
+
+`set_realtime` 的语义（2026-11-04 改）：实时档下**钟面直接等于控制端本机墙钟**。
+控制台随 `tz_offset_min`（分钟，东为正，UTC+8 = 480）一起送，服务端据此把
+`SystemTime` 的 UTC 分钟数换算成本地时间，并**每秒对表一次**；高峰计价、出餐、
+时段判定用的都是这个钟面。没有 `tz_offset_min` 时退回 `wall_minute`，再缺用 UTC 兜底。
+控制台在 `welcome` 时若发现已是实时档，会主动补发一次对表（幂等，只纠钟面）。
+
+`stop_server`（仅 `control`）是 2026-11-04 新增的：控制台「基础设置 → 停止服务器」用它
+停掉进程。收尾路径与 Ctrl-C 完全一致（停止监听 → 主循环 `final_flush` 落库 → 退出），
+回执先于停机发出，所以控制台能先看到 ack 再看到断线。
 
 ---
 

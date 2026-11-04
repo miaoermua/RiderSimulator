@@ -93,6 +93,15 @@ pub enum ClientMessage {
     AcceptAssign { order_id: OrderId },
     /// 催单。
     Urge { order_id: OrderId },
+    /// 报备：骑手在店里等餐时上报异常。
+    ///
+    /// 目前只有一种：`merchant_slow`（商家出餐慢）。报备**本身不改时限**，
+    /// 只在订单上挂个记；出餐那一刻按实际等餐时长与
+    /// `SimConfig::report.slow_multiplier` 补时限，并广播 `order_extended`。
+    ReportIncident {
+        order_id: OrderId,
+        kind: IncidentKind,
+    },
     /// 到店确认（真人骑手必须点）。
     ArriveShop { order_id: OrderId },
     /// 到达顾客。
@@ -195,11 +204,30 @@ pub enum ClientMessage {
     ///
     /// `wall_minute` 是真实钟表的「当日第几分钟」（0..1439），由控制端浏览器给出，
     /// 服务端不引入时区库。缺省时用 UTC 兜底。
+    /// 切换实时档：1 模拟分钟 = 真实 60 秒，**且钟面直接等于本机墙钟**。
+    ///
+    /// `wall_minute` 是真实钟表的「当日第几分钟」（0..1439），由控制端浏览器给出。
+    /// `tz_offset_min` 是控制端所在时区相对 UTC 的偏移（分钟，东为正，UTC+8 = 480）——
+    /// 有了它服务端就能自己从 `SystemTime` 换算出操作者的本地时间，**每秒对表一次**，
+    /// 不再依赖「对齐一次 + 累加器」那套会漂的做法。
+    ///
+    /// 两个都不给时退回 UTC 兜底（老客户端兼容）。
     SetRealtime {
         enabled: bool,
         #[serde(default)]
         wall_minute: Option<u32>,
+        #[serde(default)]
+        tz_offset_min: Option<i32>,
     },
+    /// **停掉服务进程**（控制台「基础设置 → 停止服务器」）。
+    ///
+    /// 走的是和 Ctrl-C 同一条收尾路径：先停止接收新连接，再让主循环跑完
+    /// `final_flush()` 落库，最后进程退出。**不是硬切**——否则最后一次自动存档
+    /// 之后的进度会丢在内存里。
+    ///
+    /// 回执先于停机发出（`{"stopping": true}`），否则控制台只能看到连接被切断，
+    /// 分不清是"点上了"还是"服务本来就挂了"。
+    StopServer,
     /// 给单个骑手改名（控制端 / 骑手卡片上的就近改名）。
     RenameRider { rider_id: RiderId, name: String },
     /// 按名单批量重命名模拟骑手（顺序对应 id 升序，空行跳过）。
@@ -354,6 +382,17 @@ pub struct AiPatch {
     pub host_mode: Option<String>,
 }
 
+/// 报备的异常类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentKind {
+    /// 商家出餐慢。
+    ///
+    /// 报备后，出餐那一刻按「实际等餐分钟 × 报备增时倍率」给这单补时限。
+    /// 等餐超时本身已经有罚单，这个加时是给「不替商家的锅挨罚」留的出口。
+    MerchantSlow,
+}
+
 /// `set_config` 的载荷。每个字段都是可选的，越界值在服务端夹取。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConfigPatch {
@@ -431,6 +470,11 @@ pub struct ConfigPatch {
     /// 情绪见底时接单门槛倍率，夹到 1~2（1.0 = 情绪不影响接单）。
     #[serde(default)]
     pub mood_lazy_threshold_max: Option<f32>,
+    /// 报备加时倍率，夹到 1.0~5.0（1.0 = 等多久补多久）。
+    ///
+    /// 只在「报备过商家出餐慢」的单上生效，且**出餐那一刻**才结算。
+    #[serde(default)]
+    pub report_slow_multiplier: Option<f32>,
 
     // ---- 计价规则（「单价系统」）----
     /// 起步价（分），0~2000。
@@ -691,12 +735,26 @@ mod tests {
         let ClientMessage::SetRealtime {
             enabled,
             wall_minute,
+            tz_offset_min,
         } = m
         else {
             panic!("应解析为 set_realtime");
         };
         assert!(enabled);
         assert_eq!(wall_minute, Some(870));
+        assert_eq!(tz_offset_min, None);
+
+        // 时区偏移单独送：UTC+8 = 480。
+        let m: ClientMessage =
+            serde_json::from_str(r#"{"type":"set_realtime","enabled":true,"tz_offset_min":480}"#)
+                .unwrap();
+        assert!(matches!(
+            m,
+            ClientMessage::SetRealtime {
+                tz_offset_min: Some(480),
+                ..
+            }
+        ));
 
         // wall_minute 可以缺省，由服务端兜底。
         let m: ClientMessage =
@@ -705,7 +763,8 @@ mod tests {
             m,
             ClientMessage::SetRealtime {
                 enabled: false,
-                wall_minute: None
+                wall_minute: None,
+                tz_offset_min: None,
             }
         ));
 

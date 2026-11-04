@@ -757,6 +757,33 @@ fn finish_waiting(
     now: u64,
     events: &mut Vec<SimEvent>,
 ) {
+    // 出餐 = 兑现「商家出餐慢」的报备：按实际等了多久补时限。
+    //
+    // 放在这里而不是报备那一刻：只有出餐时才知道商家到底慢了多少。
+    // 分钟级 tick 与秒级 `pump_waiting` 都走这个出口，两条路径都不会漏。
+    let waited = world
+        .rider(rid)
+        .and_then(|r| r.held.iter().find(|h| h.order_id == oid))
+        .map(|h| now.saturating_sub(h.wait_started_min) as u32)
+        .unwrap_or(0);
+    let extra = world.cfg.report.extension_for(waited);
+    let mut extended = None;
+    if let Some(order) = world.order_mut(oid) {
+        let applied = order.credit_slow_report(extra);
+        if applied > 0 {
+            extended = Some((applied, order.promised_minutes));
+        }
+    }
+    if let Some((extra_minutes, promised_minutes)) = extended {
+        events.push(SimEvent::OrderExtended {
+            order_id: oid,
+            rider_id: rid,
+            extra_minutes,
+            promised_minutes,
+            reason: "merchant_slow".into(),
+        });
+    }
+
     let travel = world
         .rider(rid)
         .and_then(|r| world.order(oid).map(|o| ai::customer_leg_min(world, r, o)))

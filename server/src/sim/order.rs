@@ -184,6 +184,13 @@ pub struct Order {
     /// 真人骑手的等餐倒计时走秒，不再按模拟分钟一格一格跳。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep_seconds: Option<u32>,
+    /// 「商家出餐慢」的报备时刻（模拟分钟）。`None` = 没报备过。
+    ///
+    /// 报备本身不改任何时限：它只是**挂个记**。真正加时发生在出餐那一刻
+    /// （`tick::finish_waiting`），因为那时才知道到底等了多久——
+    /// 报备瞬间就加时，骑手会学会「到店先点一下」，等于白送时限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_reported_at_min: Option<u64>,
 }
 
 impl Order {
@@ -221,6 +228,24 @@ impl Order {
         } else {
             self.created_at_min
         }
+    }
+
+    /// 该单是否报备过「商家出餐慢」。
+    pub fn is_slow_reported(&self) -> bool {
+        self.slow_reported_at_min.is_some()
+    }
+
+    /// 出餐时给这单补时限，返回实际补了多少分钟。
+    ///
+    /// 补的是**承诺时限**（`promised_minutes`），不是「已过时间」：
+    /// 截止时间由 `created_at_min + promised_minutes` 算出，加承诺就是往后推截止。
+    /// 补多少由调用方按 `ReportRules::extension_for` 算好传进来——这里只管落账。
+    pub fn credit_slow_report(&mut self, extension_min: u32) -> u32 {
+        if !self.is_slow_reported() || extension_min == 0 {
+            return 0;
+        }
+        self.promised_minutes += extension_min;
+        extension_min
     }
 
     /// 是否超过承诺送达时间（含背单缓冲）。
@@ -277,7 +302,6 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn order() -> Order {
         Order {
             id: 1,
@@ -315,6 +339,7 @@ mod tests {
             urge_count: 0,
             prep_minutes: None,
             prep_seconds: None,
+            slow_reported_at_min: None,
         }
     }
 
@@ -331,5 +356,40 @@ mod tests {
         assert!(OrderStatus::Pending.is_active());
         assert!(OrderStatus::Delivered.is_finished());
         assert!(!OrderStatus::Expired.is_active());
+    }
+
+    /// 报备加时只在「报备过」的单上生效，且加的是承诺时限（不是创建时刻）。
+    #[test]
+    fn slow_report_extends_the_promise_only_when_reported() {
+        use crate::sim::config::ReportRules;
+
+        let rules = ReportRules::default();
+        // 20 分钟 × 默认 1.5 = 30 分钟。
+        assert_eq!(rules.extension_for(20), 30);
+
+        let mut o = order();
+        let base = o.promised_minutes;
+
+        // 没报备：加时请求会被拒（返回 0，承诺不动）。
+        assert_eq!(o.credit_slow_report(rules.extension_for(20)), 0);
+        assert_eq!(o.promised_minutes, base);
+
+        // 报备过：按倍率补。
+        o.slow_reported_at_min = Some(100);
+        assert_eq!(o.credit_slow_report(rules.extension_for(20)), 30);
+        assert_eq!(o.promised_minutes, base + 30);
+
+        // 等 0 分钟 → 补 0，不凭空加时。
+        assert_eq!(rules.extension_for(0), 0);
+
+        // 倍率越界会被夹到 1.0~5.0：配置错了也不至于把承诺推到天上去。
+        let greedy = ReportRules {
+            slow_multiplier: 99.0,
+        };
+        assert_eq!(greedy.extension_for(10), 50);
+        let stingy = ReportRules {
+            slow_multiplier: 0.2,
+        };
+        assert_eq!(stingy.extension_for(10), 10, "低于 1.0 按 1.0 算");
     }
 }

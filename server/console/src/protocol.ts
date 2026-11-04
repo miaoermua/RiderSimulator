@@ -271,6 +271,8 @@ export interface ConfigView {
   mood_enabled: boolean;
   /** 情绪见底时接单门槛最多 ×几（懒惰的力度）。 */
   mood_lazy_threshold_max: number;
+  /** 报备加时倍率：报备过「商家出餐慢」的单，出餐时补「等餐分钟 × 该值」。 */
+  report_slow_multiplier: number;
   /** 坐标系：方案 A 里由控制端设置，服务端下发快照时据此转换。 */
   coord_system: CoordSystem;
 }

@@ -9,6 +9,7 @@ import '../protocol.dart';
 import '../screens/order_detail_page.dart';
 import 'chat_sheet.dart';
 import 'delivery_map.dart';
+import 'report_sheet.dart';
 import 'slide_confirm.dart';
 
 /// 订单卡的形态：决定底部操作区画什么。
@@ -519,6 +520,14 @@ class _Actions extends StatelessWidget {
               onPressed: () => _openChat(context),
               icon: const Icon(Icons.support_agent, size: 18),
               label: Text(_chatLabel),
+            ),
+            // 报备：取货路上才会用到——最典型的就是「商家出餐慢」，
+            // 其余诉求（取消订单）也收在同一个抽屉里，避免卡片上堆一排按钮。
+            OutlinedButton.icon(
+              onPressed: () =>
+                  showReportSheet(context, order: order, client: client),
+              icon: const Icon(Icons.flag_outlined, size: 18),
+              label: const Text('报备'),
             ),
             FilledButton(
               onPressed: () => client.arriveShop(order.id),

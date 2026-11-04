@@ -222,6 +222,16 @@ class GameClient {
   void acceptAssign(int orderId) =>
       _send({'type': Msg.acceptAssign, 'order_id': orderId});
   void urge(int orderId) => _send({'type': Msg.urge, 'order_id': orderId});
+
+  /// 报备「商家出餐慢」。
+  ///
+  /// 报备**不当场加时**：服务端只在订单上挂个记，等真正出餐那一刻按
+  /// 「实际等餐分钟 × 平台配的倍率」补承诺时限，然后推 `order_extended`。
+  void reportSlow(int orderId) => _send({
+        'type': Msg.reportIncident,
+        'order_id': orderId,
+        'kind': 'merchant_slow',
+      });
   void arriveShop(int orderId) =>
       _send({'type': Msg.arriveShop, 'order_id': orderId});
   void arriveCustomer(int orderId) =>

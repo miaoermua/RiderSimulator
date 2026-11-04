@@ -276,6 +276,7 @@ pub fn event_name(ev: &SimEvent) -> &'static str {
         SimEvent::OrderExpired { .. } => "order_expired",
         SimEvent::AssignRejected { .. } => "assign_rejected",
         SimEvent::OrderPickedUp { .. } => "order_picked_up",
+        SimEvent::OrderExtended { .. } => "order_extended",
         SimEvent::OrderDelivered { .. } => "order_delivered",
         SimEvent::RiderStateChanged { .. } => "rider_state_changed",
         SimEvent::RiderFinance { .. } => "rider_finance",

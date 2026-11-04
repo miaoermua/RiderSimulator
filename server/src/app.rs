@@ -40,6 +40,7 @@ use crate::llm::{
     ValidatedWorldOp, WorldFetch,
     customer::{ChatReply, CustomerBrain, ReplySource},
 };
+use crate::net::protocol::IncidentKind;
 use crate::net::{
     Ack, ApiAuth, ApiError, ClientMessage, ConnId, DispatchItem, Envelope, Hub, Inbound,
     PROTOCOL_VERSION, Role, RpcReply, RpcRequest, code, render_snapshot, server_info,
@@ -258,6 +259,24 @@ pub struct App {
     outbox: Vec<SimEvent>,
     /// 控制端指令的业务失败。
     outbox_err: Option<ClaimError>,
+
+    /// 「停止服务器」的出口，[`App::serve`] 起 HTTP 之前塞进来。
+    ///
+    /// `None` = 没起服务（测试里直接跑 `run`），此时 `stop_server` 只回执不生效——
+    /// 没有监听端口就没有可停的东西。
+    ///
+    /// 为什么不是 `std::process::exit`：停服务要**先落库再退出**，`run` 末尾的
+    /// `final_flush()` 才是收尾。硬切会把最后一档进度丢在内存里。
+    stop_tx: Option<watch::Sender<bool>>,
+
+    /// 控制端所在时区相对 UTC 的偏移（分钟，东为正；UTC+8 = 480）。
+    ///
+    /// 实时档靠它把「本机墙钟」换算成模拟时钟的分钟数：服务端自己的时区未必
+    /// 与操作者一致（容器里通常是 UTC），**时钟要跟着操作者走**，否则晚上八点
+    /// 进游戏会被判成凌晨，高峰计价与出餐系数全错。
+    ///
+    /// `None` = 还没有控制端报过时区，实时档退回「对齐一次就不再纠正」的老路子。
+    clock_offset_min: Option<i32>,
 }
 
 impl App {
@@ -372,6 +391,8 @@ impl App {
             tick_count: 0,
             outbox: Vec::new(),
             outbox_err: None,
+            stop_tx: None,
+            clock_offset_min: None,
         }
     }
 
@@ -401,6 +422,40 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// 控制端所在时区的「当日第几分钟」。没有时区信息时返回 `None`。
+    fn wall_clock_minute(&self) -> Option<u32> {
+        let off = self.clock_offset_min?;
+        Some((utc_minute_of_day() as i64 + off as i64).rem_euclid(1440) as u32)
+    }
+
+    /// 把模拟钟面按本机墙钟纠正一次，返回新的分钟数。
+    ///
+    /// **只动 `sim_minute`（跨零点时连带 `day`）**：截止时间全挂在 `elapsed_min` 上，
+    /// 改它会让在跑的单凭空超时或凭空续命——`World::align_clock` 的注释里写着同一条。
+    ///
+    /// 跨零点的判定用「前一刻已在午夜之后、此刻落在凌晨」这条窄带，而不是
+    /// `target < prev`：时区改错、手动对齐都可能让 target 变小，那不是新的一天。
+    fn apply_wall_clock(&mut self) -> Option<u32> {
+        let target = self.wall_clock_minute()?;
+        let prev = self.world.sim_minute;
+        if target == prev {
+            return Some(target);
+        }
+        if prev >= 23 * 60 + 30 && target < 60 {
+            self.world.day += 1;
+        }
+        self.world.sim_minute = target;
+        Some(target)
+    }
+
+    /// 实时档每秒的对表。暂停时不推钟——「暂停」的语义是世界冻住。
+    fn sync_wall_clock(&mut self) {
+        if self.world.cfg.speed_multiplier == 0 {
+            return;
+        }
+        self.apply_wall_clock();
     }
 
     /// 绑定端口 + 跑主循环。Ctrl-C 或监听失败时退出。
@@ -436,11 +491,17 @@ impl App {
             },
         );
         let (tx, rx) = watch::channel(false);
+        // 控制台「停止服务器」走这条**反向**通道：主循环收到指令后翻转它，
+        // axum 于是走和 Ctrl-C 完全相同的优雅停机路径（不再接新连接 → 主循环收尾）。
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        self.stop_tx = Some(stop_tx);
         let app_task = tokio::spawn(self.run(rx));
 
-        let server = axum::serve(listener, router).with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("收到中断信号，正在收尾");
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => tracing::info!("收到中断信号，正在收尾"),
+                _ = stop_rx.changed() => tracing::info!("控制台请求停止服务，正在收尾"),
+            }
         });
         let result = server.await;
         let _ = tx.send(true);
@@ -474,6 +535,10 @@ impl App {
                         if !events.is_empty() {
                             self.publish(&events);
                         }
+                        // **每秒纠正一次钟面**，而不是靠「攒够 60 秒走一分钟」的累加器。
+                        // 累加器会漂：一次卡顿、一次节拍重排，误差就留在那里再也回不来；
+                        // 实时档的承诺是「钟表就是墙钟」，那就每秒重新对一次表。
+                        self.sync_wall_clock();
                         realtime_acc_ms += REALTIME_BEAT_MS;
                         if realtime_acc_ms >= SIM_MINUTE_MS {
                             realtime_acc_ms -= SIM_MINUTE_MS;
@@ -2007,6 +2072,7 @@ impl App {
             | M::Reject { .. }
             | M::AcceptAssign { .. }
             | M::Urge { .. }
+            | M::ReportIncident { .. }
             | M::ArriveShop { .. }
             | M::ArriveCustomer { .. }
             | M::Deliver { .. }
@@ -2066,6 +2132,31 @@ impl App {
                     Err(e) => self.ack_err(conn_id, "urge", e),
                 }
             }
+            // 报备：目前只有「商家出餐慢」。**报备不当场加时**，
+            // 只在订单上挂个记，出餐那一刻按实际等餐时长结算
+            // （见 `tick::finish_waiting` 与 `SimConfig::report`）。
+            M::ReportIncident { order_id, kind } => match kind {
+                IncidentKind::MerchantSlow => {
+                    match scheduler::report_slow(&mut self.world, rid, order_id) {
+                        Ok(events) => {
+                            self.publish(&events);
+                            let mult = self.world.cfg.report.slow_multiplier;
+                            self.hub.send_ack(
+                                conn_id,
+                                &Ack::ok_with(
+                                    "report_incident",
+                                    json!({
+                                        "kind": "merchant_slow",
+                                        "slow_multiplier": mult,
+                                        "note": "已记录：出餐时按实际等餐时长补承诺时限",
+                                    }),
+                                ),
+                            );
+                        }
+                        Err(e) => self.ack_err(conn_id, "report_incident", e),
+                    }
+                }
+            },
             M::ArriveShop { order_id } => {
                 let r = scheduler::arrive_shop(&mut self.world, rid, order_id);
                 self.finish_simple(conn_id, "arrive_shop", r)
@@ -2274,7 +2365,13 @@ impl App {
             M::SetRealtime {
                 enabled,
                 wall_minute,
+                tz_offset_min,
             } => self.control(conn_id, role, "set_realtime", |app| {
+                if let Some(off) = tz_offset_min {
+                    // 合法范围 UTC-12 ~ UTC+14；越界只可能是客户端算错了，
+                    // 夹住比拒掉好——拒掉会让实时档整个不可用。
+                    app.clock_offset_min = Some(off.clamp(-12 * 60, 14 * 60));
+                }
                 app.world.cfg.realtime = enabled;
                 if !enabled {
                     // 退回模拟档：真人不能留在加速世界里。
@@ -2282,10 +2379,15 @@ impl App {
                 }
                 let mut aligned = None;
                 if enabled {
-                    // 对齐真实钟表：分钟数由控制端浏览器给（服务端不引时区库），
-                    // 缺省用 UTC 兜底。
-                    let minute = wall_minute.unwrap_or_else(utc_minute_of_day);
-                    aligned = Some(app.world.align_clock(minute));
+                    // 有时区偏移就以本机墙钟为准（此后每秒对表）；
+                    // 没有就退回客户端给的分钟数，服务端不引时区库。
+                    aligned = match app.apply_wall_clock() {
+                        Some(m) => Some(m),
+                        None => {
+                            let minute = wall_minute.unwrap_or_else(utc_minute_of_day);
+                            Some(app.world.align_clock(minute))
+                        }
+                    };
                 }
                 // 对齐完要从「现在」重新计时：否则上一档剩下的那半个节拍
                 // 会立刻把刚对齐的钟面推走一分钟。
@@ -2301,9 +2403,32 @@ impl App {
                     "realtime": enabled,
                     "wall_minute": aligned,
                     "sim_minute": app.world.sim_minute,
+                    "tz_offset_min": app.clock_offset_min,
                     "tick_interval_ms": app.world.cfg.tick_interval_ms(),
                 }))
             }),
+            // 停服务：**先回执再停机**。反过来的话控制台只会看到连接被切断，
+            // 分不清是"点上了"还是"服务本来就挂了"。
+            M::StopServer => {
+                if role != Role::Control {
+                    self.hub.send_ack(
+                        conn_id,
+                        &Ack::err("stop_server", code::NOT_A_CONTROLLER, "只有控制端能改世界"),
+                    );
+                    return;
+                }
+                self.hub.send_ack(
+                    conn_id,
+                    &Ack::ok_with("stop_server", json!({ "stopping": true })),
+                );
+                match &self.stop_tx {
+                    Some(tx) => {
+                        let _ = tx.send(true);
+                    }
+                    // 没起监听（测试里直接跑主循环）：回执照给，只是没有可停的东西。
+                    None => tracing::warn!("收到 stop_server，但当前没起服务，忽略"),
+                }
+            }
             M::RenameRider { rider_id, name } => match self.account_rename_plan(rider_id, &name) {
                 Err(reason) => {
                     self.ack_fail(conn_id, "rename_rider", code::BAD_CREDENTIALS, &reason)
@@ -2705,6 +2830,10 @@ impl App {
         }
         if let Some(v) = p.mood_lazy_threshold_max {
             cfg.mood.lazy_threshold_max = v.clamp(1.0, 2.0);
+        }
+        if let Some(v) = p.report_slow_multiplier {
+            let (lo, hi) = crate::sim::config::REPORT_SLOW_MULTIPLIER_RANGE;
+            cfg.report.slow_multiplier = v.clamp(lo, hi);
         }
         // 计价规则只影响之后新生成的订单，已在跑的单沿用当时的报价。
         if let Some(v) = p.base_fee_cents {
@@ -3702,6 +3831,7 @@ fn client_action_name(msg: &ClientMessage) -> &'static str {
         M::Reject { .. } => "reject",
         M::AcceptAssign { .. } => "accept_assign",
         M::Urge { .. } => "urge",
+        M::ReportIncident { .. } => "report_incident",
         M::ArriveShop { .. } => "arrive_shop",
         M::ArriveCustomer { .. } => "arrive_customer",
         M::Deliver { .. } => "deliver",
@@ -3722,6 +3852,7 @@ fn client_action_name(msg: &ClientMessage) -> &'static str {
         M::SetConfig { .. } => "set_config",
         M::SetRiderOnline { .. } => "set_rider_online",
         M::SetRealtime { .. } => "set_realtime",
+        M::StopServer => "stop_server",
         M::RenameRider { .. } => "rename_rider",
         M::SetRiderNames { .. } => "set_rider_names",
         M::SetLlmConfig { .. } => "set_llm_config",
