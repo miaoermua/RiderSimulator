@@ -190,14 +190,13 @@ impl LlmConfig {
         }
     }
 
-    /// 本配置下**实际生效的总时长上限**（两种模式里更宽的那个）。
+    /// 本配置下 `complete_json` 使用的总请求预算。
     ///
-    /// 给 `reqwest::Client::builder().timeout()` 用。单个请求还会再设一次
-    /// 更紧的（见 [`LlmClient::complete_json`]），但client 级必须是宽的那个，
-    /// 否则会把请求级的覆盖掉。
+    /// `reqwest` Client、单次请求和 App watchdog 共用这个预算，避免多套计时器
+    /// 对同一次请求采用不同的过期时间。
     pub fn effective_timeout(&self) -> Duration {
         if self.stream {
-            self.stream_timeout.max(self.timeout)
+            self.stream_timeout
         } else {
             self.timeout
         }
@@ -401,6 +400,27 @@ impl LlmError {
             LlmError::Timeout(_) | LlmError::Http(_) | LlmError::Status { .. }
         )
     }
+
+    pub fn kind(&self) -> LlmFailureKind {
+        match self {
+            LlmError::Timeout(_) => LlmFailureKind::Timeout,
+            LlmError::Status { status: 429, .. } => LlmFailureKind::RateLimited,
+            LlmError::Http(_) | LlmError::Status { .. } => LlmFailureKind::Provider,
+            LlmError::BadJson { .. } => LlmFailureKind::InvalidJson,
+            LlmError::KeyMissing | LlmError::Empty | LlmError::MissingField(_) => {
+                LlmFailureKind::InvalidResponse
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmFailureKind {
+    Timeout,
+    RateLimited,
+    Provider,
+    InvalidJson,
+    InvalidResponse,
 }
 
 /// 上游给出的一个可用模型。
@@ -460,8 +480,8 @@ impl LlmClient {
     /// 本地推理服务（Ollama / vLLM / LM Studio）大多不校验 Key，
     /// 「能不能列出模型」跟「LLM 决策有没有启用」是两回事，别混在一起。
     pub fn metadata_only(cfg: LlmConfig) -> Result<Self, LlmError> {
-        // **client 级超时取流式预算**（两种模式里更宽的那个），实际生效的
-        // 上限交给每个请求自己设。
+        // Client、请求级 timeout 和 timeout_at 共用同一预算；App watchdog
+        // 也从这个值推导 deadline，避免配置变化后各自使用不同上限。
         //
         // 原因：reqwest 的 `Client::timeout()` 是**整个 client 的总时长上限**，
         // 一旦设小，它会盖掉请求级的 `.timeout()`。若这里写死 `cfg.timeout`
@@ -515,22 +535,18 @@ impl LlmClient {
             self.cfg.timeout
         };
 
-        let resp = self
+        let deadline = tokio::time::Instant::now() + budget;
+        let request = self
             .http
             .post(self.cfg.endpoint())
             .bearer_auth(&self.cfg.api_key)
             .json(&body)
             // 单独设一次超时：即使 Client 被复用，决策也不能等太久。
-            .timeout(budget)
-            .send()
+            .timeout(budget);
+        let resp = tokio::time::timeout_at(deadline, request.send())
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::Timeout(budget)
-                } else {
-                    LlmError::Http(e)
-                }
-            })?;
+            .map_err(|_| LlmError::Timeout(budget))?
+            .map_err(|e| map_request_error(e, budget))?;
 
         let status = resp.status();
 
@@ -539,20 +555,26 @@ impl LlmClient {
             // 所以先看 status，非 2xx 就把原文整段读出来再报错——
             // 和非流式保持同样的错误信息形态，调用方不用分叉。
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = tokio::time::timeout_at(deadline, resp.text())
+                    .await
+                    .map_err(|_| LlmError::Timeout(budget))?
+                    .map_err(|e| map_request_error(e, budget))?;
                 return Err(LlmError::Status {
                     status: status.as_u16(),
                     body: truncate(&text, 300),
                 });
             }
-            let content = self.collect_sse(resp).await?;
+            let content = self.collect_sse(resp, deadline, budget).await?;
             return extract_json(&content).ok_or_else(|| LlmError::BadJson {
                 raw: truncate(&content, 300),
                 detail: "无法从流式内容里提取出 JSON 对象".to_string(),
             });
         }
 
-        let text = resp.text().await?;
+        let text = tokio::time::timeout_at(deadline, resp.text())
+            .await
+            .map_err(|_| LlmError::Timeout(budget))?
+            .map_err(|e| map_request_error(e, budget))?;
         if !status.is_success() {
             return Err(LlmError::Status {
                 status: status.as_u16(),
@@ -608,7 +630,12 @@ impl LlmClient {
     /// - 单个分片 JSON 坏了 → **跳过继续**，不因一个畸形帧丢掉整个回复。
     /// - `reasoning_content`（部分模型的思维链）→ 忽略，只取 `content`。
     /// - 没收到 `[DONE]` 就断流 → 已收到的照样返回，让上层去校验。
-    async fn collect_sse(&self, resp: reqwest::Response) -> Result<String, LlmError> {
+    async fn collect_sse(
+        &self,
+        resp: reqwest::Response,
+        deadline: tokio::time::Instant,
+        total_budget: Duration,
+    ) -> Result<String, LlmError> {
         use futures::StreamExt;
 
         let mut stream = resp.bytes_stream();
@@ -618,37 +645,31 @@ impl LlmClient {
         // 单独掐表，因为「上游一直没动」和「模型正在写」是两种故障：
         // 前者要快速退回算法（省下整个总预算给下一层），后者得给足时间。
         let first_budget = self.cfg.first_token_timeout;
-        match tokio::time::timeout(first_budget, stream.next()).await {
+        let first_deadline = deadline.min(tokio::time::Instant::now() + first_budget);
+        match tokio::time::timeout_at(first_deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
             // 流正常结束却一个字节都没有：上游返回了空 body。
             Ok(None) => return Err(LlmError::Empty),
             // 连接中途断了：已经收到的部分可能仍然可用，但作为「首字节」阶段
             // 它连一个字都没拿到，直接按 IO 错误报。
             Ok(Some(Err(e))) => return Err(LlmError::Http(e)),
-            Err(_) => return Err(LlmError::Timeout(first_budget)),
+            Err(_) => {
+                let timeout = if first_deadline == deadline {
+                    total_budget
+                } else {
+                    first_budget
+                };
+                return Err(LlmError::Timeout(timeout));
+            }
         }
 
         // ── 阶段二：收剩余分片 ──
-        // 首字节已经等到过了，给剩下的留足总预算。
-        let total_budget = self.cfg.stream_timeout;
-        let collect = async {
-            while let Some(item) = stream.next().await {
-                // 中途某个分片读失败（连接重置等）：**停止**，用已收到的继续。
-                // 丢弃整个回复反而更糟——可能已经收全了。
-                let Ok(chunk) = item else { break };
-                buf.extend_from_slice(&chunk);
-                // 收到 [DONE] 就收工：不少网关会保持连接不关，
-                // 死等 body 结束只会白白耗到超时。
-                if has_done_marker(&buf) {
-                    break;
-                }
+        // 断流或总 deadline 到期时，已收到的内容仍交给上层校验。
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(deadline, stream.next()).await {
+            buf.extend_from_slice(&chunk);
+            if has_done_marker(&buf) {
+                break;
             }
-        };
-        if tokio::time::timeout(total_budget, collect).await.is_err() {
-            // 已经收了一部分，但没等到 [DONE]：**照样返回**。
-            // 让上层去校验/丢弃，比直接报超时更有用——有时回复其实已经完整了，
-            // 只是上游忘了发终止帧。
-            tracing::debug!("SSE 未收到 [DONE]，用已收到的部分继续");
         }
 
         let text = String::from_utf8_lossy(&buf);
@@ -812,6 +833,14 @@ fn sse_content(raw: &str) -> String {
         }
     }
     out
+}
+
+fn map_request_error(error: reqwest::Error, budget: Duration) -> LlmError {
+    if error.is_timeout() {
+        LlmError::Timeout(budget)
+    } else {
+        LlmError::Http(error)
+    }
 }
 
 /// 从模型输出里抠出 JSON 对象。
@@ -1087,6 +1116,31 @@ mod tests {
     }
 
     #[test]
+    fn provider_failures_have_distinct_observable_categories() {
+        assert_eq!(
+            LlmError::Timeout(Duration::from_secs(1)).kind(),
+            LlmFailureKind::Timeout
+        );
+        assert_eq!(
+            LlmError::Status {
+                status: 429,
+                body: String::new(),
+            }
+            .kind(),
+            LlmFailureKind::RateLimited
+        );
+        assert_eq!(
+            LlmError::BadJson {
+                raw: "not json".into(),
+                detail: "parse error".into(),
+            }
+            .kind(),
+            LlmFailureKind::InvalidJson
+        );
+        assert_eq!(LlmError::Empty.kind(), LlmFailureKind::InvalidResponse);
+    }
+
+    #[test]
     fn timeout_default_matches_the_design() {
         assert_eq!(LlmConfig::default().timeout, Duration::from_secs(3));
     }
@@ -1299,10 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_budget_must_exceed_the_plain_timeout() {
-        // 这是「一开流式就随机超时」那个坑的守卫：
-        // client 级超时取 effective_timeout，若它比流式预算还短，
-        // 请求级的 12 秒会被 client 级的覆盖掉。
+    fn client_and_request_use_the_same_mode_specific_budget() {
         let cfg = LlmConfig::default();
         assert!(cfg.stream_timeout > cfg.timeout);
         assert_eq!(cfg.effective_timeout(), cfg.stream_timeout);
@@ -1310,6 +1361,15 @@ mod tests {
         let mut off = cfg.clone();
         off.stream = false;
         assert_eq!(off.effective_timeout(), cfg.timeout);
+
+        let mut custom = cfg;
+        custom.timeout = Duration::from_secs(30);
+        custom.stream_timeout = Duration::from_secs(12);
+        assert_eq!(
+            custom.effective_timeout(),
+            custom.stream_timeout,
+            "流式预算是 complete_json 的真实 deadline，不应被非流式 timeout 拉长"
+        );
     }
 
     #[test]

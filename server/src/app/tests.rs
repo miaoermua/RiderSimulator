@@ -1116,7 +1116,7 @@ fn brain_prepare_is_skipped_when_llm_is_off() {
     let mut app = app();
     assert!(!app.llm_enabled());
     app.maybe_start_plan();
-    assert!(app.inflight_since.is_none());
+    assert!(app.inflight.is_none());
     assert!(app.pending_plan.is_none());
 }
 
@@ -1188,9 +1188,7 @@ async fn an_enabled_station_layer_does_not_starve_the_rider_layer() {
 
     // 站长只是被记掉了间隔，不是被关掉：再过它一个间隔就重新到期。
     // （世界是从 06:00 开局的，所以只能相对推进，不能写成绝对分钟。）
-    app.orchestrator.finish(AiLayer::Rider);
-    app.inflight_since = None;
-    app.inflight_layer = None;
+    app.cancel_request(Some(AiLayer::Rider), "test_cleanup");
     app.world.sim_minute += AiLayer::Station.min_interval_min();
     assert_eq!(
         app.orchestrator.next_due(&app.world),
@@ -1336,6 +1334,38 @@ fn reject_reverts_pending_world_ops() {
 }
 
 #[test]
+fn manual_world_changes_invalidate_unapplied_director_operations() {
+    use crate::sim::weather::Weather;
+
+    let mut app = control_app();
+    let (mut control, _) = hello(&mut app, 1, None);
+    drain(&mut control);
+
+    let target = if app.world.weather == Weather::Fog {
+        Weather::HeavyRain
+    } else {
+        Weather::Fog
+    };
+    app.pending_world_ops = vec![ValidatedWorldOp::SetWeather {
+        weather: Weather::HeavyRain,
+        why: "旧模型决定".into(),
+    }];
+    app.pending_decision = Some((55, "director"));
+    send(&mut app, 1, ClientMessage::SetWeather { weather: target });
+    assert!(app.pending_world_ops.is_empty());
+    assert!(app.pending_decision.is_none());
+
+    app.pending_world_ops = vec![ValidatedWorldOp::SetCommission {
+        rate: 0.18,
+        why: "旧模型决定".into(),
+    }];
+    app.pending_decision = Some((56, "director"));
+    send(&mut app, 1, ClientMessage::SetCommissionRate { rate: 0.12 });
+    assert!(app.pending_world_ops.is_empty());
+    assert!(app.pending_decision.is_none());
+}
+
+#[test]
 fn reject_of_an_applied_decision_only_leaves_a_record() {
     let mut app = app();
     let out = app.rpc_reject_ai(999).unwrap();
@@ -1386,6 +1416,50 @@ async fn task_message_requires_owning_the_order() {
 }
 
 #[test]
+fn repeated_task_submission_while_step_is_pending_does_not_start_another_judgment() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let (mut rx, _) = hello(&mut app, 1, Some(&rider_token(rid)));
+    let oid = app.world.generate_order().expect("应该能出一单");
+    attach_task(&mut app, oid, rid, 1);
+    let key = TaskStepKey {
+        order_id: oid,
+        task_id: "leave_at_door".into(),
+        step: 1,
+    };
+    app.pending_task_steps.insert(key);
+    drain(&mut rx);
+
+    for _ in 0..2 {
+        send(
+            &mut app,
+            1,
+            ClientMessage::TaskMessage {
+                order_id: oid,
+                text: "放门口".into(),
+            },
+        );
+    }
+
+    let messages = drain(&mut rx);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["event"] == "ack")
+            .count(),
+        2
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["event"] != "task_message"),
+        "同一步在途时重复提交不能重复广播或执行"
+    );
+    assert_eq!(app.orchestrator.calls_today(app.world.day), 0);
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 1);
+}
+
+#[test]
 fn a_ruling_advances_the_task_and_pays_the_reward() {
     let mut app = app();
     let rid = app.world.spawn_human_rider("张三");
@@ -1399,6 +1473,7 @@ fn a_ruling_advances_the_task_and_pays_the_reward() {
     let before = app.world.rider(rid).unwrap().cash_cents;
 
     app.on_ruling(PendingRuling {
+        request_id: None,
         rider_id: rid,
         order_id: oid,
         step: 1,
@@ -1423,6 +1498,217 @@ fn a_ruling_advances_the_task_and_pays_the_reward() {
 }
 
 #[test]
+fn replayed_or_reassigned_task_rulings_cannot_pay_rewards() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let other = app.world.spawn_human_rider("李四");
+    let oid = app.world.generate_order().expect("应该能出一单");
+    attach_task(&mut app, oid, rid, 1);
+    let reward = app.step_reward("leave_at_door", 1).unwrap();
+    let before = app.world.rider(rid).unwrap().cash_cents;
+    let ruling = PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "放门口".into(),
+        ruling: TaskRuling {
+            task_done: true,
+            reason: "已放门口".into(),
+            rating_delta: 0.0,
+            penalty_cents: 0,
+            source: RulingSource::Keyword,
+        },
+    };
+
+    app.on_ruling(ruling.clone());
+    app.on_ruling(ruling);
+    assert_eq!(
+        app.world.rider(rid).unwrap().cash_cents,
+        before + reward,
+        "重放同一步结果不能重复发奖"
+    );
+
+    attach_task(&mut app, oid, other, 2);
+    let before_reassigned = app.world.rider(rid).unwrap().cash_cents;
+    app.on_ruling(PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 2,
+        task_id: "leave_at_door".into(),
+        rider_text: "完成".into(),
+        ruling: TaskRuling {
+            task_done: true,
+            reason: "迟到的旧骑手裁决".into(),
+            rating_delta: 0.0,
+            penalty_cents: 0,
+            source: RulingSource::Keyword,
+        },
+    });
+    assert_eq!(
+        app.world.rider(rid).unwrap().cash_cents,
+        before_reassigned,
+        "订单改派后，旧骑手的结果不能发奖"
+    );
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 2);
+}
+
+#[tokio::test]
+async fn timed_out_task_request_rejects_its_late_result() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let oid = app.world.generate_order().expect("应该能出一单");
+    attach_task(&mut app, oid, rid, 1);
+    let key = TaskStepKey {
+        order_id: oid,
+        task_id: "leave_at_door".into(),
+        step: 1,
+    };
+    app.pending_task_steps.insert(key.clone());
+    assert!(app.orchestrator.begin_event(AiLayer::TaskJudge, &app.world));
+
+    let request_id = app.allocate_request_id();
+    let fallback = PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "不符合关键词".into(),
+        ruling: TaskRuling::from_keywords("不符合关键词", &[]),
+    };
+    let handle = tokio::spawn(async {});
+    assert!(app.register_request(
+        request_id,
+        AiLayer::TaskJudge,
+        &handle,
+        Some(InflightFallback::Task(fallback)),
+        Some(key),
+    ));
+
+    app.expire_request(request_id);
+    app.on_ruling(PendingRuling {
+        request_id: Some(request_id),
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "迟到的模型结果".into(),
+        ruling: TaskRuling {
+            task_done: true,
+            reason: "不应执行".into(),
+            rating_delta: 0.1,
+            penalty_cents: 0,
+            source: RulingSource::Llm,
+        },
+    });
+
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 1);
+    assert!(app.inflight.is_none(), "超时后应释放全局请求占位");
+    assert_eq!(app.orchestrator.task_judge_stats().timeouts, 1);
+    assert_eq!(app.orchestrator.task_judge_stats().stale_results, 1);
+}
+
+#[tokio::test]
+async fn cancellation_invalidates_old_generation_without_blocking_a_new_request() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let oid = app.world.generate_order().expect("应该能出一单");
+    attach_task(&mut app, oid, rid, 1);
+    let key = TaskStepKey {
+        order_id: oid,
+        task_id: "leave_at_door".into(),
+        step: 1,
+    };
+
+    app.pending_task_steps.insert(key.clone());
+    assert!(app.orchestrator.begin_event(AiLayer::TaskJudge, &app.world));
+    let old_id = app.allocate_request_id();
+    let old_fallback = PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "不符合关键词".into(),
+        ruling: TaskRuling::from_keywords("不符合关键词", &[]),
+    };
+    let old_handle = tokio::spawn(async {});
+    assert!(app.register_request(
+        old_id,
+        AiLayer::TaskJudge,
+        &old_handle,
+        Some(InflightFallback::Task(old_fallback)),
+        Some(key.clone()),
+    ));
+
+    app.cancel_request(Some(AiLayer::TaskJudge), "test_cancel");
+    assert!(app.inflight.is_none());
+    assert_eq!(app.orchestrator.task_judge_stats().cancelled, 1);
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 1);
+
+    app.pending_task_steps.insert(key.clone());
+    assert!(app.orchestrator.begin_event(AiLayer::TaskJudge, &app.world));
+    let new_id = app.allocate_request_id();
+    let new_fallback = PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "不符合关键词".into(),
+        ruling: TaskRuling::from_keywords("不符合关键词", &[]),
+    };
+    let new_handle = tokio::spawn(async {});
+    assert!(app.register_request(
+        new_id,
+        AiLayer::TaskJudge,
+        &new_handle,
+        Some(InflightFallback::Task(new_fallback)),
+        Some(key),
+    ));
+
+    app.on_ruling(PendingRuling {
+        request_id: Some(old_id),
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "旧请求迟到".into(),
+        ruling: TaskRuling {
+            task_done: true,
+            reason: "不能覆盖新请求".into(),
+            rating_delta: 0.1,
+            penalty_cents: 0,
+            source: RulingSource::Llm,
+        },
+    });
+    assert_eq!(app.inflight.as_ref().unwrap().request_id, new_id);
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 1);
+
+    app.on_ruling(PendingRuling {
+        request_id: Some(new_id),
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "新请求结果".into(),
+        ruling: TaskRuling {
+            task_done: true,
+            reason: "已完成".into(),
+            rating_delta: 0.0,
+            penalty_cents: 0,
+            source: RulingSource::Llm,
+        },
+    });
+    assert!(app.inflight.is_none());
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 2);
+    assert_eq!(app.orchestrator.task_judge_stats().stale_results, 1);
+}
+
+#[test]
 fn a_failed_ruling_keeps_the_step_and_lets_the_customer_answer() {
     let mut app = app();
     let rid = app.world.spawn_human_rider("张三");
@@ -1432,6 +1718,7 @@ fn a_failed_ruling_keeps_the_step_and_lets_the_customer_answer() {
     let before = app.world.rider(rid).unwrap().cash_cents;
 
     app.on_ruling(PendingRuling {
+        request_id: None,
         rider_id: rid,
         order_id: oid,
         step: 1,

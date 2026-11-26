@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::client::{LlmClient, LlmConfig};
+use super::client::{LlmClient, LlmConfig, LlmFailureKind};
 
 /// 单次索赔的**代码硬顶**（分）。LLM 说要 5000 也没用。
 pub const MAX_COMPENSATION_CENTS: i64 = 2000;
@@ -67,6 +67,8 @@ pub enum ReplySource {
     Preset,
     /// LLM 输出了非法字段，整条作废后回退预设。
     Rejected,
+    /// 请求失败后回退预设，携带可统计的错误类别。
+    Failed(LlmFailureKind),
 }
 
 /// 一次顾客回应。**所有字段都已夹取，可以拿起来直接执行。**
@@ -211,7 +213,10 @@ impl CustomerBrain {
             Ok(v) => v,
             Err(e) => {
                 tracing::debug!(error = %e, "顾客大脑调用失败，回退预设话术");
-                return fallback;
+                return ChatReply {
+                    source: ReplySource::Failed(e.kind()),
+                    ..fallback
+                };
             }
         };
         self.sanitize(&raw, fallback)

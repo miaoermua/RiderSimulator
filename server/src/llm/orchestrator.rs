@@ -54,6 +54,8 @@ pub enum AiLayer {
     /// 但它**共用同一个并发坑位和同一条 96 次预算**：对话真的会挤掉派单决策的
     /// 额度，这是当初明确接受的取舍（见 `DEFAULT_MAX_CALLS_PER_DAY`）。
     Customer,
+    /// 任务裁决。事件触发，不参与轮询，但请求仍受全局并发与预算治理。
+    TaskJudge,
 }
 
 impl AiLayer {
@@ -72,6 +74,7 @@ impl AiLayer {
             AiLayer::Rider => 2,
             // 对话垫底：它只影响单笔体验，挤掉世界推进不划算。
             AiLayer::Customer => 3,
+            AiLayer::TaskJudge => 4,
         }
     }
 
@@ -83,6 +86,7 @@ impl AiLayer {
             AiLayer::Rider => 8,
             // 不轮询，这个值不会被读到。
             AiLayer::Customer => 0,
+            AiLayer::TaskJudge => 0,
         }
     }
 
@@ -93,6 +97,7 @@ impl AiLayer {
             AiLayer::Station => "station",
             AiLayer::Director => "director",
             AiLayer::Customer => "customer",
+            AiLayer::TaskJudge => "task_judge",
         }
     }
 
@@ -102,6 +107,7 @@ impl AiLayer {
             "station" => Some(AiLayer::Station),
             "director" | "beacon" => Some(AiLayer::Director),
             "customer" | "chat" => Some(AiLayer::Customer),
+            "task_judge" => Some(AiLayer::TaskJudge),
             _ => None,
         }
     }
@@ -112,6 +118,7 @@ impl AiLayer {
             AiLayer::Station => "站长 AI",
             AiLayer::Director => "烽火台 AI",
             AiLayer::Customer => "顾客对话",
+            AiLayer::TaskJudge => "任务裁决",
         }
     }
 
@@ -127,6 +134,7 @@ impl AiLayer {
             AiLayer::Station => 1,
             AiLayer::Director => 2,
             AiLayer::Customer => 3,
+            AiLayer::TaskJudge => 4,
         }
     }
 }
@@ -143,6 +151,14 @@ pub struct LayerStats {
     pub dropped: u64,
     /// 回退到算法的次数（超时 / 非法 JSON / 全被丢弃）。
     pub fallbacks: u64,
+    pub timeouts: u64,
+    pub rate_limited: u64,
+    pub provider_errors: u64,
+    pub invalid_json: u64,
+    pub invalid_output: u64,
+    pub no_action: u64,
+    pub cancelled: u64,
+    pub stale_results: u64,
 }
 
 impl LayerStats {
@@ -161,18 +177,18 @@ pub struct AiOrchestrator {
     /// 三层共享同一个 HTTP 客户端（内部是 Arc，clone 便宜）。
     client: Option<LlmClient>,
     /// 各层独立的节流器。`Customer` 那一格不用（它不轮询），但下标要保持对齐。
-    throttles: [Throttle; 4],
+    throttles: [Throttle; 5],
     /// 当前在飞的那一层。同一时刻只允许一个请求。
     inflight: Option<AiLayer>,
     /// 各层的开关。关掉的层不参与调度（控制台「三层开关」/ 未实现的层先关）。
-    enabled: [bool; 4],
+    enabled: [bool; 5],
     /// 预算所属的「天」。跨天自动重置 `calls_today`。
     day: u32,
     /// 今日总调用数（跨层累计）。
     calls_today: u32,
     max_calls_per_day: u32,
     /// 各层统计（含 `Customer`）。
-    layer_stats: [LayerStats; 4],
+    layer_stats: [LayerStats; 5],
     /// 最近一次的说明，给控制端。
     last_note: String,
 }
@@ -199,11 +215,11 @@ impl AiOrchestrator {
             client,
             throttles: std::array::from_fn(|_| Throttle::new(u32::MAX)),
             inflight: None,
-            enabled: [true; 4],
+            enabled: [true; 5],
             day: 0,
             calls_today: 0,
             max_calls_per_day,
-            layer_stats: [LayerStats::default(); 4],
+            layer_stats: [LayerStats::default(); 5],
             last_note: String::new(),
         }
     }
@@ -281,6 +297,10 @@ impl AiOrchestrator {
         self.layer_stats[AiLayer::Customer.index()]
     }
 
+    pub fn task_judge_stats(&self) -> LayerStats {
+        self.layer_stats[AiLayer::TaskJudge.index()]
+    }
+
     pub fn last_note(&self) -> &str {
         &self.last_note
     }
@@ -297,7 +317,7 @@ impl AiOrchestrator {
         }
         self.inflight = None;
         self.calls_today = 0;
-        self.layer_stats = [LayerStats::default(); 4];
+        self.layer_stats = [LayerStats::default(); 5];
         self.last_note.clear();
     }
 
@@ -348,6 +368,17 @@ impl AiOrchestrator {
         true
     }
 
+    /// 事件型低优先级请求不得抢占当前已到期的定时层。
+    pub fn begin_event(&mut self, layer: AiLayer, world: &World) -> bool {
+        if self
+            .next_due(world)
+            .is_some_and(|due| due.priority() < layer.priority())
+        {
+            return false;
+        }
+        self.begin(layer, world)
+    }
+
     /// **跳过一层的这一轮**：推进它的间隔记账，但不扣预算、不占并发、不记调用。
     ///
     /// 给「搭车」的层用——站长层的限单 / 强派跟着骑手层那一轮请求一起下发
@@ -369,6 +400,31 @@ impl AiOrchestrator {
     pub fn fail(&mut self, layer: AiLayer) {
         self.layer_stats[layer.index()].failures += 1;
         self.finish(layer);
+    }
+
+    pub fn record_failure_kind(&mut self, layer: AiLayer, kind: super::client::LlmFailureKind) {
+        let stats = &mut self.layer_stats[layer.index()];
+        stats.failures += 1;
+        match kind {
+            super::client::LlmFailureKind::Timeout => stats.timeouts += 1,
+            super::client::LlmFailureKind::RateLimited => stats.rate_limited += 1,
+            super::client::LlmFailureKind::Provider => stats.provider_errors += 1,
+            super::client::LlmFailureKind::InvalidJson => stats.invalid_json += 1,
+            super::client::LlmFailureKind::InvalidResponse => stats.invalid_output += 1,
+        }
+    }
+
+    pub fn record_no_action(&mut self, layer: AiLayer) {
+        self.layer_stats[layer.index()].no_action += 1;
+    }
+
+    pub fn record_cancel(&mut self, layer: AiLayer) {
+        self.layer_stats[layer.index()].cancelled += 1;
+        self.finish(layer);
+    }
+
+    pub fn record_stale(&mut self, layer: AiLayer) {
+        self.layer_stats[layer.index()].stale_results += 1;
     }
 
     /// 记一次回退到算法。
@@ -437,6 +493,7 @@ mod tests {
         assert_eq!(AiLayer::Director.min_interval_min(), 60);
         assert_eq!(AiLayer::Station.min_interval_min(), 20);
         assert_eq!(AiLayer::Rider.min_interval_min(), 8);
+        assert_eq!(AiLayer::TaskJudge.min_interval_min(), 0);
     }
 
     #[test]
@@ -529,6 +586,43 @@ mod tests {
         w.sim_minute += 60;
         assert_eq!(orch.next_due(&w), None);
         assert!(!orch.begin(AiLayer::Rider, &w), "预算用完不该能占坑");
+    }
+
+    #[test]
+    fn task_judge_uses_global_budget_and_yields_to_due_scheduled_layers() {
+        let w = world();
+        let mut orch = orchestrated(1);
+
+        assert!(
+            !orch.begin_event(AiLayer::TaskJudge, &w),
+            "event-driven task judging must not jump ahead of a due Director request"
+        );
+        assert_eq!(orch.calls_today(w.day), 0);
+
+        for layer in AiLayer::ALL {
+            orch.set_layer_enabled(layer, false);
+        }
+        assert!(orch.begin_event(AiLayer::TaskJudge, &w));
+        assert_eq!(orch.calls_today(w.day), 1);
+        assert_eq!(orch.inflight(), Some(AiLayer::TaskJudge));
+        assert!(!orch.begin(AiLayer::Customer, &w));
+        orch.finish(AiLayer::TaskJudge);
+        assert_eq!(orch.remaining_budget(w.day), 0);
+    }
+
+    #[test]
+    fn request_failures_keep_provider_categories() {
+        let w = world();
+        let mut orch = orchestrated(2);
+        assert!(orch.begin(AiLayer::TaskJudge, &w));
+        orch.record_failure_kind(
+            AiLayer::TaskJudge,
+            super::super::client::LlmFailureKind::RateLimited,
+        );
+        orch.finish(AiLayer::TaskJudge);
+        assert_eq!(orch.task_judge_stats().failures, 1);
+        assert_eq!(orch.task_judge_stats().rate_limited, 1);
+        assert_eq!(orch.task_judge_stats().timeouts, 0);
     }
 
     #[test]

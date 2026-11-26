@@ -58,6 +58,7 @@ export interface AiDecisionEntry {
   /** 状态指纹 + 是否命中缓存（成本优化的观测口）。 */
   fingerprint?: string;
   cached?: boolean;
+  trim?: { riders: number; orders: number; remarks: number; episodes: number };
   /** 烽火台旁白。 */
   narrate?: string;
   /** 本地标记：已被人工否决。 */
@@ -719,6 +720,14 @@ class ConsoleStore {
           latencyMs: b.latency_ms,
           fingerprint: b.fingerprint,
           cached: b.cached,
+          trim: b.trim
+            ? {
+                riders: Number(b.trim.riders ?? 0),
+                orders: Number(b.trim.orders ?? 0),
+                remarks: Number(b.trim.remarks ?? 0),
+                episodes: Number(b.trim.episodes ?? 0),
+              }
+            : undefined,
         });
         break;
       }

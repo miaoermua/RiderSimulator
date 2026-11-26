@@ -21,7 +21,7 @@
 //! 2. **任务裁决同理。** 骑手说一句话，服务端立刻回一句「已收到」，
 //!    真正的判定结果稍后由 `ruling` 通道送回。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -31,12 +31,13 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     watch,
 };
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::human::{self, HostMode};
 use crate::llm::{
     AiLayer, AiOrchestrator, DirectorBrain, LayerKey, LayerModels, LlmClient, LlmConfig, ModelInfo,
-    PlanFetch, PreparedPlan, PreparedWorldPlan, TacticalBrain, TaskJudge, TaskRuling,
+    PlanFetch, PreparedPlan, PreparedWorldPlan, RulingSource, TacticalBrain, TaskJudge, TaskRuling,
     ValidatedWorldOp, WorldFetch,
     customer::{ChatReply, CustomerBrain, ReplySource},
 };
@@ -64,6 +65,7 @@ use crate::store::{ChatRecord, Store};
 const REALTIME_BEAT_MS: u64 = 1000;
 /// 一个模拟分钟有多少真实毫秒。
 const SIM_MINUTE_MS: u64 = 60_000;
+const REQUEST_DEADLINE_GRACE: Duration = Duration::from_millis(500);
 
 /// 服务端运行时选项。**与 `SimConfig` 分开**：这些是「服务器怎么跑」，
 /// 不是「模拟世界怎么算」。
@@ -119,14 +121,42 @@ impl Default for AppOptions {
 }
 
 /// 后台任务送回来的一条任务裁决。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PendingRuling {
+    request_id: Option<u64>,
     rider_id: RiderId,
     order_id: OrderId,
     step: usize,
     task_id: String,
     rider_text: String,
     ruling: TaskRuling,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct TaskStepKey {
+    order_id: OrderId,
+    task_id: String,
+    step: usize,
+}
+
+#[derive(Debug)]
+enum InflightFallback {
+    Customer {
+        rider_id: RiderId,
+        order_id: OrderId,
+        reply: ChatReply,
+    },
+    Task(PendingRuling),
+}
+
+#[derive(Debug)]
+struct InflightRequest {
+    request_id: u64,
+    layer: AiLayer,
+    deadline: Instant,
+    abort: AbortHandle,
+    fallback: Option<InflightFallback>,
+    task_key: Option<TaskStepKey>,
 }
 
 /// 一个等着开口的顾客。
@@ -147,6 +177,7 @@ struct PendingChat {
 /// 后台送回来的一次顾客回应。
 #[derive(Debug)]
 struct ChatInbound {
+    request_id: u64,
     rider_id: RiderId,
     order_id: OrderId,
     reply: ChatReply,
@@ -168,10 +199,19 @@ struct ModelListing {
 /// 所以回来的必定是当时占坑的那一层。
 #[derive(Debug)]
 enum AiInbound {
-    /// 骑手层：一批动作 + 策略。`u64` 是决策 id。
-    Rider(u64, PreparedPlan, PlanFetch),
-    /// 烽火台层：世界参数调整 + 旁白。`u64` 是决策 id。
-    Director(u64, PreparedWorldPlan, WorldFetch),
+    /// 第二个 id 是用户可见的决策 id，与异步请求身份分开。
+    Rider {
+        request_id: u64,
+        decision_id: u64,
+        prepared: PreparedPlan,
+        fetched: PlanFetch,
+    },
+    Director {
+        request_id: u64,
+        decision_id: u64,
+        prepared: PreparedWorldPlan,
+        fetched: WorldFetch,
+    },
 }
 
 /// 主循环。
@@ -224,10 +264,11 @@ pub struct App {
     /// 与其无限增长，不如把最老的丢掉——反正它那份兜底话术也过期了。
     pending_chats: VecDeque<PendingChat>,
 
-    /// 已占坑、正在后台打 HTTP 的那一轮。`None` = 没有在途请求。
-    inflight_since: Option<Instant>,
-    /// 在飞的是哪一层（用于超时兜底时把编排器的坑还回去）。
-    inflight_layer: Option<AiLayer>,
+    /// 唯一的在途请求。request_id 管异步生命周期，不复用决策 id。
+    inflight: Option<InflightRequest>,
+    next_request_id: u64,
+    /// 同一任务步骤至多存在一个待完成裁决。
+    pending_task_steps: HashSet<TaskStepKey>,
     /// 已经拿到、等下一个 tick 消费的计划。
     pending_plan: Option<LlmPlan>,
     /// 已经校验、等下一 tick 落地的世界操作（烽火台）。
@@ -376,8 +417,9 @@ impl App {
             chat_tx,
             chat_rx: Some(chat_rx),
             pending_chats: VecDeque::new(),
-            inflight_since: None,
-            inflight_layer: None,
+            inflight: None,
+            next_request_id: 1,
+            pending_task_steps: HashSet::new(),
             pending_plan: None,
             pending_world_ops: Vec::new(),
             world_history: Vec::new(),
@@ -403,6 +445,155 @@ impl App {
 
     pub fn llm_enabled(&self) -> bool {
         self.opts.llm_enabled && self.brain.is_enabled()
+    }
+
+    fn llm_allowed(&self) -> bool {
+        self.llm_enabled() && self.world.cfg.llm_brain_enabled
+    }
+
+    fn allocate_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn register_request(
+        &mut self,
+        request_id: u64,
+        layer: AiLayer,
+        handle: &tokio::task::JoinHandle<()>,
+        fallback: Option<InflightFallback>,
+        task_key: Option<TaskStepKey>,
+    ) -> bool {
+        if self.inflight.is_some() || self.orchestrator.inflight() != Some(layer) {
+            handle.abort();
+            tracing::error!(
+                request_id,
+                layer = layer.key(),
+                "LLM request registration violated the single-flight invariant"
+            );
+            self.orchestrator.record_stale(layer);
+            return false;
+        }
+
+        self.inflight = Some(InflightRequest {
+            request_id,
+            layer,
+            deadline: Instant::now() + self.llm_config.effective_timeout() + REQUEST_DEADLINE_GRACE,
+            abort: handle.abort_handle(),
+            fallback,
+            task_key,
+        });
+        true
+    }
+
+    fn finish_request(&mut self, request_id: u64, layer: AiLayer) -> bool {
+        let Some(active) = self.inflight.as_ref() else {
+            self.orchestrator.record_stale(layer);
+            tracing::warn!(
+                request_id,
+                layer = layer.key(),
+                "discarded late LLM response"
+            );
+            return false;
+        };
+        if active.request_id != request_id || active.layer != layer {
+            self.orchestrator.record_stale(layer);
+            tracing::warn!(
+                request_id,
+                active_request_id = active.request_id,
+                layer = layer.key(),
+                active_layer = active.layer.key(),
+                "discarded superseded LLM response"
+            );
+            return false;
+        }
+        if Instant::now() > active.deadline {
+            self.expire_request(request_id);
+            self.orchestrator.record_stale(layer);
+            return false;
+        }
+
+        self.inflight = None;
+        self.orchestrator.finish(layer);
+        true
+    }
+
+    fn expire_request(&mut self, request_id: u64) {
+        let Some(active) = self
+            .inflight
+            .take_if(|request| request.request_id == request_id)
+        else {
+            return;
+        };
+        active.abort.abort();
+        self.orchestrator
+            .record_failure_kind(active.layer, crate::llm::LlmFailureKind::Timeout);
+        self.orchestrator.record_fallback(active.layer);
+        tracing::warn!(
+            request_id,
+            layer = active.layer.key(),
+            "LLM request deadline expired; request aborted"
+        );
+        self.apply_request_fallback(active.fallback);
+        if let Some(key) = active.task_key {
+            self.pending_task_steps.remove(&key);
+        }
+    }
+
+    fn cancel_request(&mut self, layer: Option<AiLayer>, reason: &'static str) {
+        let should_cancel = self
+            .inflight
+            .as_ref()
+            .is_some_and(|request| layer.is_none_or(|layer| request.layer == layer));
+        if !should_cancel {
+            return;
+        }
+        let Some(active) = self.inflight.take() else {
+            return;
+        };
+        active.abort.abort();
+        self.orchestrator.record_cancel(active.layer);
+        tracing::info!(
+            request_id = active.request_id,
+            layer = active.layer.key(),
+            reason,
+            "LLM request cancelled"
+        );
+        self.apply_request_fallback(active.fallback);
+        if let Some(key) = active.task_key {
+            self.pending_task_steps.remove(&key);
+        }
+    }
+
+    fn apply_request_fallback(&mut self, fallback: Option<InflightFallback>) {
+        match fallback {
+            Some(InflightFallback::Customer {
+                rider_id,
+                order_id,
+                reply,
+            }) => self.apply_customer_reply(rider_id, order_id, reply),
+            Some(InflightFallback::Task(mut ruling)) => {
+                ruling.request_id = None;
+                ruling.ruling.source = RulingSource::Keyword;
+                self.on_ruling(ruling);
+            }
+            None => {}
+        }
+    }
+
+    fn discard_pending_decision(&mut self, layer: &'static str) {
+        match layer {
+            "rider" => self.pending_plan = None,
+            "director" => self.pending_world_ops.clear(),
+            _ => return,
+        }
+        if self
+            .pending_decision
+            .is_some_and(|(_, pending_layer)| pending_layer == layer)
+        {
+            self.pending_decision = None;
+        }
     }
 
     /// 当前一个 tick 的现实时长。
@@ -526,6 +717,10 @@ impl App {
         let mut realtime_acc_ms: u64 = 0;
 
         loop {
+            let request_deadline = self
+                .inflight
+                .as_ref()
+                .map(|request| (request.request_id, request.deadline));
             tokio::select! {
                 _ = sleep_until(next) => {
                     if self.world.cfg.realtime {
@@ -548,6 +743,17 @@ impl App {
                         self.on_tick();
                     }
                     next = Instant::now() + self.period();
+                }
+                _ = async {
+                    if let Some((_, deadline)) = request_deadline {
+                        sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some((request_id, _)) = request_deadline {
+                        self.expire_request(request_id);
+                    }
                 }
                 Some(msg) = inbound.recv() => {
                     self.on_inbound(msg);
@@ -600,18 +806,6 @@ impl App {
         // 暂停：倍率 0 时世界完全冻住，但网络照常收发（否则客户端会以为掉线）。
         if self.world.cfg.speed_multiplier == 0 {
             return;
-        }
-
-        // 兜底：后台任务如果因为意外没送回结果，别让 LLM 永久卡死。
-        if let Some(since) = self.inflight_since
-            && since.elapsed() > Duration::from_secs(10)
-        {
-            tracing::warn!("LLM 计划超时未归，放弃这一轮");
-            self.inflight_since = None;
-            if let Some(layer) = self.inflight_layer.take() {
-                self.orchestrator.record_fallback(layer);
-                self.orchestrator.finish(layer);
-            }
         }
 
         // 烽火台上一轮拿到的世界操作，在这一 tick 前落地。
@@ -736,6 +930,7 @@ impl App {
         let station = Station::for_world(&self.world);
         let kpi = StationKpi::compute(&self.world, &station);
         let bs = self.brain.stats();
+        let task_stats = self.orchestrator.task_judge_stats();
         let cache_total = bs.cached_hits + bs.calls;
         let hit_rate = if cache_total == 0 {
             0.0
@@ -773,8 +968,28 @@ impl App {
                     "applied": s.applied,
                     "dropped": s.dropped,
                     "fallbacks": s.fallbacks,
+                    "timeouts": s.timeouts,
+                    "rate_limited": s.rate_limited,
+                    "provider_errors": s.provider_errors,
+                    "invalid_json": s.invalid_json,
+                    "invalid_output": s.invalid_output,
+                    "no_action": s.no_action,
+                    "cancelled": s.cancelled,
+                    "stale_results": s.stale_results,
                 })
             }).collect::<Vec<_>>(),
+            "task_judge": {
+                "calls": task_stats.calls,
+                "failures": task_stats.failures,
+                "fallbacks": task_stats.fallbacks,
+                "timeouts": task_stats.timeouts,
+                "rate_limited": task_stats.rate_limited,
+                "provider_errors": task_stats.provider_errors,
+                "invalid_json": task_stats.invalid_json,
+                "invalid_output": task_stats.invalid_output,
+                "cancelled": task_stats.cancelled,
+                "stale_results": task_stats.stale_results,
+            },
             "station": {
                 "id": station.id,
                 "name": station.name,
@@ -794,6 +1009,11 @@ impl App {
     fn rpc_set_ai(&mut self, patch: &crate::net::AiPatch) -> RpcReply {
         if let Some(on) = patch.enabled {
             self.world.cfg.llm_brain_enabled = on;
+            if !on {
+                self.cancel_request(None, "llm_disabled");
+                self.discard_pending_decision("rider");
+                self.discard_pending_decision("director");
+            }
         }
         for (layer, flag) in [
             (AiLayer::Rider, patch.rider),
@@ -804,6 +1024,19 @@ impl App {
                 // 站长层搭骑手层的车（`station_ops`），不单独发请求：开了它只是
                 // 让「站长该决策了」这一轮到点时也顺带跑一轮骑手（见 `maybe_start_plan`）。
                 self.orchestrator.set_layer_enabled(layer, on);
+                if !on {
+                    match layer {
+                        AiLayer::Rider => {
+                            self.cancel_request(Some(layer), "rider_layer_disabled");
+                            self.discard_pending_decision("rider");
+                        }
+                        AiLayer::Director => {
+                            self.cancel_request(Some(layer), "director_layer_disabled");
+                            self.discard_pending_decision("director");
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if let Some(mode) = patch.host_mode.as_deref() {
@@ -904,10 +1137,10 @@ impl App {
     /// 「轮到哪一层」全交给 [`AiOrchestrator::next_due`]：它统一管预算、间隔、
     /// 并发（同一时刻只有一个在飞）。这里只负责按层的类型组装请求。
     fn maybe_start_plan(&mut self) {
-        if self.inflight_since.is_some() {
+        if self.inflight.is_some() {
             return;
         }
-        if !self.llm_enabled() || !self.world.cfg.llm_brain_enabled {
+        if !self.llm_allowed() {
             return;
         }
         // 托管模式「全停机」：连 LLM 都不调了，纯手动跑单。
@@ -916,7 +1149,8 @@ impl App {
         }
         match self.orchestrator.next_due(&self.world) {
             Some(AiLayer::Director) => self.start_director(),
-            Some(AiLayer::Rider) => self.start_rider(),
+            Some(AiLayer::Rider) if self.world.cfg.ai_batch_enabled => self.start_rider(),
+            Some(AiLayer::Rider) => self.orchestrator.skip_interval(AiLayer::Rider, &self.world),
             // 站长层**搭骑手层的车**：限单 / 强派这些 `station_ops` 跟着骑手层那一轮
             // 请求一起下发（见 `llm::protocol`），站长自己不单独发请求。
             //
@@ -925,11 +1159,13 @@ impl App {
             Some(AiLayer::Station) => {
                 self.orchestrator
                     .skip_interval(AiLayer::Station, &self.world);
-                self.start_rider();
+                if self.world.cfg.ai_batch_enabled {
+                    self.start_rider();
+                }
             }
             // 顾客对话**事件驱动**，不在 `ALL` 里，永远不会从 `next_due` 冒出来。
             // 它走 [`App::maybe_start_chat`] 那条独立入口。写出来只为让编译器满意。
-            Some(AiLayer::Customer) => {}
+            Some(AiLayer::Customer | AiLayer::TaskJudge) => {}
             None => {}
         }
     }
@@ -963,6 +1199,9 @@ impl App {
 
     /// 占骑手层的坑，组装一批动作 + 策略的请求。
     fn start_rider(&mut self) {
+        if !self.llm_allowed() || !self.world.cfg.ai_batch_enabled {
+            return;
+        }
         let idle = self.ai_roster();
         let pending = self.world.pending_orders();
         let prepared = match self.brain.prepare(&self.world, &idle, &pending) {
@@ -978,19 +1217,30 @@ impl App {
             return;
         }
         let tx = self.plan_tx.clone();
-        let id = self.take_decision_id();
-        self.inflight_since = Some(Instant::now());
-        self.inflight_layer = Some(AiLayer::Rider);
-        tokio::spawn(async move {
+        let request_id = self.allocate_request_id();
+        let decision_id = self.take_decision_id();
+        let handle = tokio::spawn(async move {
             let fetched = prepared.request().await;
-            if tx.send(AiInbound::Rider(id, prepared, fetched)).is_err() {
+            if tx
+                .send(AiInbound::Rider {
+                    request_id,
+                    decision_id,
+                    prepared,
+                    fetched,
+                })
+                .is_err()
+            {
                 tracing::debug!("主循环已退出，丢弃这一轮 LLM 结果");
             }
         });
+        self.register_request(request_id, AiLayer::Rider, &handle, None, None);
     }
 
     /// 占烽火台层的坑，组装世界参数请求。
     fn start_director(&mut self) {
+        if !self.llm_allowed() {
+            return;
+        }
         let history = self.world_history.clone();
         let prepared = match self.director.prepare(&self.world, &history) {
             Ok(p) => p,
@@ -1003,15 +1253,23 @@ impl App {
             return;
         }
         let tx = self.plan_tx.clone();
-        let id = self.take_decision_id();
-        self.inflight_since = Some(Instant::now());
-        self.inflight_layer = Some(AiLayer::Director);
-        tokio::spawn(async move {
+        let request_id = self.allocate_request_id();
+        let decision_id = self.take_decision_id();
+        let handle = tokio::spawn(async move {
             let fetched = prepared.request().await;
-            if tx.send(AiInbound::Director(id, prepared, fetched)).is_err() {
+            if tx
+                .send(AiInbound::Director {
+                    request_id,
+                    decision_id,
+                    prepared,
+                    fetched,
+                })
+                .is_err()
+            {
                 tracing::debug!("主循环已退出，丢弃这一轮 LLM 结果");
             }
         });
+        self.register_request(request_id, AiLayer::Director, &handle, None, None);
     }
 
     /// 分配一个决策 id。**单调递增**，控制台凭它否决某一条具体决策。
@@ -1024,15 +1282,38 @@ impl App {
     /// 后台结果回来的统一入口，按层分发。
     fn on_ai(&mut self, ai: AiInbound) {
         match ai {
-            AiInbound::Rider(id, p, f) => self.on_plan(id, p, f),
-            AiInbound::Director(id, p, f) => self.on_world_plan(id, p, f),
+            AiInbound::Rider {
+                request_id,
+                decision_id,
+                prepared,
+                fetched,
+            } => self.on_plan(request_id, decision_id, prepared, fetched),
+            AiInbound::Director {
+                request_id,
+                decision_id,
+                prepared,
+                fetched,
+            } => self.on_world_plan(request_id, decision_id, prepared, fetched),
         }
     }
 
-    fn on_plan(&mut self, decision_id: u64, prepared: PreparedPlan, fetched: PlanFetch) {
-        self.inflight_since = None;
-        self.inflight_layer = None;
-        self.orchestrator.finish(AiLayer::Rider);
+    fn on_plan(
+        &mut self,
+        request_id: u64,
+        decision_id: u64,
+        prepared: PreparedPlan,
+        fetched: PlanFetch,
+    ) {
+        if !self.finish_request(request_id, AiLayer::Rider) {
+            return;
+        }
+        if !self.llm_allowed() || !self.world.cfg.ai_batch_enabled {
+            tracing::info!(
+                request_id,
+                "discarded Rider result after dispatch was disabled"
+            );
+            return;
+        }
         // 校验必须针对**当下**的名单：这几秒里玩家可能刚连上线（AI 该让位），
         // 也可能刚掉线（AutoPilot 下该接手）。
         let idle = self.ai_roster();
@@ -1048,6 +1329,12 @@ impl App {
         // 编排器统一记账：回退、采纳、丢弃。
         if outcome.source == crate::llm::BrainSource::Fallback {
             self.orchestrator.record_fallback(AiLayer::Rider);
+        }
+        if let Some(kind) = outcome.failure_kind {
+            self.orchestrator.record_failure_kind(AiLayer::Rider, kind);
+        }
+        if outcome.no_action {
+            self.orchestrator.record_no_action(AiLayer::Rider);
         }
         // 丢弃数用 `outcome.dropped`（协议层 + tick 层合并后的条数）：
         // 只数 tick 层会和下面 `dropped_why` 的条数对不上，等于又造一个黑洞。
@@ -1140,6 +1427,7 @@ impl App {
                         "riders": outcome.trim.trimmed_riders,
                         "orders": outcome.trim.trimmed_orders,
                         "remarks": outcome.trim.truncated_remarks,
+                        "episodes": outcome.trim.trimmed_episodes,
                     },
                     "calls_today": self.brain.calls_today(),
                     "max_calls_per_day": self.brain.max_calls_per_day(),
@@ -1191,19 +1479,34 @@ impl App {
     /// 烽火台一轮回来了：校验通过的世界操作攒到下一 tick 落地。
     fn on_world_plan(
         &mut self,
+        request_id: u64,
         decision_id: u64,
         prepared: PreparedWorldPlan,
         fetched: WorldFetch,
     ) {
-        self.inflight_since = None;
-        self.inflight_layer = None;
-        self.orchestrator.finish(AiLayer::Director);
+        if !self.finish_request(request_id, AiLayer::Director) {
+            return;
+        }
+        if !self.llm_allowed() {
+            tracing::info!(
+                request_id,
+                "discarded Director result after LLM was disabled"
+            );
+            return;
+        }
 
         let outcome = self.director.finish(prepared, fetched, &self.world);
         self.last_brain_note = format!("[{}] {}", outcome.source.as_str(), outcome.note);
 
         if outcome.source == crate::llm::BrainSource::Fallback {
             self.orchestrator.record_fallback(AiLayer::Director);
+        }
+        if let Some(kind) = outcome.failure_kind {
+            self.orchestrator
+                .record_failure_kind(AiLayer::Director, kind);
+        }
+        if outcome.no_action {
+            self.orchestrator.record_no_action(AiLayer::Director);
         }
         let changes = outcome
             .ops
@@ -2254,6 +2557,7 @@ impl App {
             }
             M::SetWeather { weather } => self.control(conn_id, role, "set_weather", |app| {
                 if app.world.set_weather(weather) {
+                    app.discard_pending_decision("director");
                     app.outbox.push(SimEvent::WeatherChanged {
                         weather,
                         label: weather.label(),
@@ -2266,6 +2570,9 @@ impl App {
             M::SetCommissionRate { rate } => {
                 self.control(conn_id, role, "set_commission_rate", |app| {
                     let r = rate.clamp(0.0, 0.30);
+                    if app.world.cfg.commission_rate != r {
+                        app.discard_pending_decision("director");
+                    }
                     app.world.cfg.commission_rate = r;
                     Some(json!({ "commission_rate": r }))
                 })
@@ -2604,6 +2911,9 @@ impl App {
         model: Option<String>,
         layer_models: Option<std::collections::BTreeMap<String, String>>,
     ) {
+        self.cancel_request(None, "llm_config_changed");
+        self.discard_pending_decision("rider");
+        self.discard_pending_decision("director");
         if let Some(k) = api_key {
             self.llm_config.api_key = k.trim().to_string();
         }
@@ -2852,6 +3162,10 @@ impl App {
         }
         changed.sort_unstable();
         changed.dedup();
+        if p.ai_batch_enabled == Some(false) {
+            self.cancel_request(Some(AiLayer::Rider), "batch_dispatch_disabled");
+            self.discard_pending_decision("rider");
+        }
         Ok(changed)
     }
 
@@ -3471,11 +3785,11 @@ impl App {
             return;
         }
         // 没配 Key / 大脑没开：不占额度，直接用兜底话术落地。
-        if !self.customer.is_enabled() || !self.llm_enabled() {
+        if !self.customer.is_enabled() || !self.llm_allowed() {
             self.flush_chat_fallbacks();
             return;
         }
-        if self.inflight_since.is_some() {
+        if self.inflight.is_some() {
             return; // 有别的在飞，下一 tick 再来
         }
         if !self.orchestrator.begin(AiLayer::Customer, &self.world) {
@@ -3490,12 +3804,18 @@ impl App {
         };
         let tx = self.chat_tx.clone();
         let brain = self.customer.clone();
-        self.inflight_since = Some(Instant::now());
-        self.inflight_layer = Some(AiLayer::Customer);
-        tokio::spawn(async move {
+        let request_id = self.allocate_request_id();
+        let fallback = ChatReply::preset("一般", &pending.fallback);
+        let fallback_info = InflightFallback::Customer {
+            rider_id: pending.rider_id,
+            order_id: pending.order_id,
+            reply: fallback,
+        };
+        let handle = tokio::spawn(async move {
             let reply = brain.open(&pending.context, &pending.fallback).await;
             if tx
                 .send(ChatInbound {
+                    request_id,
                     rider_id: pending.rider_id,
                     order_id: pending.order_id,
                     reply,
@@ -3505,6 +3825,13 @@ impl App {
                 tracing::debug!("主循环已退出，丢弃这一次顾客回应");
             }
         });
+        self.register_request(
+            request_id,
+            AiLayer::Customer,
+            &handle,
+            Some(fallback_info),
+            None,
+        );
     }
 
     /// 攒着的顾客开口全部用兜底话术落地（**不花额度**）。
@@ -3516,12 +3843,23 @@ impl App {
 
     /// 顾客的回应回来了。
     fn on_chat_reply(&mut self, inbound: ChatInbound) {
-        self.inflight_since = None;
-        self.inflight_layer = None;
-        self.orchestrator.finish(AiLayer::Customer);
-        if inbound.reply.source == ReplySource::Rejected {
-            // 模型吐了非法 JSON，整条作废、退回预设——记一次回退。
-            self.orchestrator.record_fallback(AiLayer::Customer);
+        if !self.finish_request(inbound.request_id, AiLayer::Customer) {
+            return;
+        }
+        match inbound.reply.source {
+            ReplySource::Rejected => {
+                self.orchestrator.record_failure_kind(
+                    AiLayer::Customer,
+                    crate::llm::LlmFailureKind::InvalidResponse,
+                );
+                self.orchestrator.record_fallback(AiLayer::Customer);
+            }
+            ReplySource::Failed(kind) => {
+                self.orchestrator
+                    .record_failure_kind(AiLayer::Customer, kind);
+                self.orchestrator.record_fallback(AiLayer::Customer);
+            }
+            ReplySource::Llm | ReplySource::Preset => {}
         }
         self.apply_customer_reply(inbound.rider_id, inbound.order_id, inbound.reply);
     }
@@ -3632,6 +3970,19 @@ impl App {
             );
         };
 
+        let task_key = TaskStepKey {
+            order_id,
+            task_id: task.id.clone(),
+            step: task.step,
+        };
+        if !self.pending_task_steps.insert(task_key.clone()) {
+            self.hub.send_ack(
+                conn_id,
+                &Ack::ok_with("task_message", json!({ "status": "judging" })),
+            );
+            return;
+        }
+
         // 骑手这句先广播出去（本人 + 控制端能收到）
         self.publish(&[SimEvent::TaskMessage {
             order_id,
@@ -3647,10 +3998,36 @@ impl App {
         let tx = self.ruling_tx.clone();
         let step = task.step;
         let task_id = task.id.clone();
+        let fallback = PendingRuling {
+            request_id: None,
+            rider_id: rid,
+            order_id,
+            step,
+            task_id: task_id.clone(),
+            rider_text: text.clone(),
+            ruling: TaskRuling::from_keywords(&text, &keywords),
+        };
 
-        tokio::spawn(async move {
+        self.hub.send_ack(
+            conn_id,
+            &Ack::ok_with("task_message", json!({ "status": "judging" })),
+        );
+
+        let use_llm = self.judge.is_enabled()
+            && self.llm_allowed()
+            && self
+                .orchestrator
+                .begin_event(AiLayer::TaskJudge, &self.world);
+        if !use_llm {
+            self.on_ruling(fallback);
+            return;
+        }
+
+        let request_id = self.allocate_request_id();
+        let handle = tokio::spawn(async move {
             let ruling = judge.judge(&scenario, &text, &keywords).await;
             let msg = PendingRuling {
+                request_id: Some(request_id),
                 rider_id: rid,
                 order_id,
                 step,
@@ -3662,28 +4039,80 @@ impl App {
                 tracing::debug!("主循环已退出，丢弃这次任务裁决");
             }
         });
-
-        self.hub.send_ack(
-            conn_id,
-            &Ack::ok_with("task_message", json!({ "status": "judging" })),
-        );
+        if !self.register_request(
+            request_id,
+            AiLayer::TaskJudge,
+            &handle,
+            Some(InflightFallback::Task(fallback.clone())),
+            Some(task_key.clone()),
+        ) {
+            self.on_ruling(fallback);
+        }
     }
 
     /// 后台裁决回来了。**这里是唯一改任务进度的地方。**
     fn on_ruling(&mut self, r: PendingRuling) {
+        if let Some(request_id) = r.request_id
+            && !self.finish_request(request_id, AiLayer::TaskJudge)
+        {
+            return;
+        }
+        match r.ruling.source {
+            RulingSource::Failed(kind) => {
+                self.orchestrator
+                    .record_failure_kind(AiLayer::TaskJudge, kind);
+                self.orchestrator.record_fallback(AiLayer::TaskJudge);
+            }
+            RulingSource::Rejected => {
+                self.orchestrator.record_failure_kind(
+                    AiLayer::TaskJudge,
+                    crate::llm::LlmFailureKind::InvalidResponse,
+                );
+                self.orchestrator.record_fallback(AiLayer::TaskJudge);
+            }
+            RulingSource::Llm | RulingSource::Keyword => {}
+        }
+
+        let key = TaskStepKey {
+            order_id: r.order_id,
+            task_id: r.task_id.clone(),
+            step: r.step,
+        };
+        let step_is_current = self
+            .world
+            .order(r.order_id)
+            .filter(|order| order.assigned_to == Some(r.rider_id))
+            .and_then(|order| order.task.as_ref())
+            .is_some_and(|task| task.id == r.task_id && task.step == r.step && !task.done);
+        if !step_is_current {
+            self.pending_task_steps.remove(&key);
+            tracing::info!(
+                order_id = r.order_id,
+                task_id = %r.task_id,
+                step = r.step,
+                "discarded stale task ruling"
+            );
+            return;
+        }
+
         let mut events = Vec::new();
 
         if r.ruling.task_done {
             let total_steps = self.step_count(&r.task_id).max(1);
-            if let Some(order) = self.world.order_mut(r.order_id)
-                && let Some(task) = order.task.as_mut()
-            {
-                // 只有当裁决针对的正是当前步骤时才推进，防止乱序消息跳步。
-                if task.step == r.step {
-                    task.step += 1;
-                    task.done = task.step >= total_steps;
-                }
+            let Some(order) = self.world.order_mut(r.order_id) else {
+                self.pending_task_steps.remove(&key);
+                return;
+            };
+            let Some(task) = order.task.as_mut() else {
+                self.pending_task_steps.remove(&key);
+                return;
+            };
+            if task.id != r.task_id || task.step != r.step || task.done {
+                self.pending_task_steps.remove(&key);
+                return;
             }
+            task.step += 1;
+            task.done = task.step >= total_steps;
             events.push(SimEvent::TaskMessage {
                 order_id: r.order_id,
                 from: "system",
@@ -3723,6 +4152,7 @@ impl App {
                 task_id: r.task_id.clone(),
             });
         }
+        self.pending_task_steps.remove(&key);
 
         // 判定带来的评分变化（`TaskRuling` 已经把它夹到 [-0.1, 0.1]）
         if r.ruling.rating_delta != 0.0 {

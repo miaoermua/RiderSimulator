@@ -25,7 +25,7 @@ use crate::sim::{
 };
 
 use super::{
-    client::{LlmClient, LlmConfig},
+    client::{LlmClient, LlmConfig, LlmError, LlmFailureKind},
     protocol::{
         self, BrainRequest, DecisionResponse, TrimStats, ValidatedPolicy, ValidatedStationOp,
     },
@@ -93,6 +93,8 @@ pub struct BrainOutcome {
     pub fingerprint: u64,
     /// 请求裁剪统计。
     pub trim: TrimStats,
+    pub failure_kind: Option<LlmFailureKind>,
+    pub no_action: bool,
     /// 请求里塞了几个骑手 / 几单（控制端显示 prompt 规模）。
     pub prompt_riders: usize,
     pub prompt_orders: usize,
@@ -130,6 +132,7 @@ pub struct BrainStats {
     /// 真正打出去的 LLM 请求数。
     pub calls: u64,
     pub failures: u64,
+    pub no_action: u64,
     pub throttled: u64,
     /// 采纳的分配条数。
     pub applied: u64,
@@ -284,6 +287,7 @@ pub struct PreparedPlan {
     req: BrainRequest,
     /// 状态指纹。
     fingerprint: u64,
+    trim: TrimStats,
     /// 指纹命中缓存时，直接复用这份响应，**不发 HTTP、不占用今日额度**。
     cached: Option<Box<DecisionResponse>>,
     started: Instant,
@@ -322,9 +326,7 @@ impl PreparedPlan {
     ///
     /// 缓存命中时**直接把上次的响应还回来**——`async` 立刻返回，不会碰网络。
     ///
-    /// **不返回 `Result`**：失败原因已经被压成字符串，一路走到
-    /// [`TacticalBrain::finish`] 变成一句给控制端看的话。中间没人需要
-    /// 区分「超时」还是「网络不通」——处理方式完全一样。
+    /// 错误类型保留到 [`TacticalBrain::finish`]，用于区分请求故障和无效响应。
     pub async fn request(&self) -> PlanFetch {
         if let Some(cached) = &self.cached {
             return PlanFetch::Json(
@@ -335,7 +337,7 @@ impl PreparedPlan {
         let user = protocol::user_prompt(&self.req);
         match self.client.complete_json(system, &user).await {
             Ok(v) => PlanFetch::Json(v),
-            Err(e) => PlanFetch::Failed(e.to_string()),
+            Err(e) => PlanFetch::Failed(e),
         }
     }
 }
@@ -345,8 +347,8 @@ impl PreparedPlan {
 pub enum PlanFetch {
     /// HTTP 成功并解析出了 JSON。
     Json(serde_json::Value),
-    /// 请求失败 / 超时 / 返回体不是合法 JSON。附可读原因。
-    Failed(String),
+    /// 请求失败。保留类型，统计时可区分超时、429、服务错误和 JSON 错误。
+    Failed(LlmError),
 }
 
 /// 缓存里的一条决策。
@@ -519,7 +521,7 @@ impl TacticalBrain {
 
         // 组装请求（含预算裁剪）。**必须在占坑之前算指纹**——
         // 否则命中缓存也白占了本时段的额度。
-        let req = BrainRequest::build(world, idle, pending);
+        let (req, trim) = BrainRequest::build_with_trim(world, idle, pending);
         if req.riders.is_empty() || req.orders.is_empty() {
             self.stats.throttled += 1;
             return Err(BrainOutcome::skipped(
@@ -536,6 +538,7 @@ impl TacticalBrain {
                 client,
                 req,
                 fingerprint,
+                trim,
                 cached: Some(Box::new(resp)),
                 started: Instant::now(),
             });
@@ -549,6 +552,7 @@ impl TacticalBrain {
             client,
             req,
             fingerprint,
+            trim,
             cached: None,
             started: Instant::now(),
         })
@@ -575,6 +579,7 @@ impl TacticalBrain {
         let model = prepared.client.model().to_string();
         let fingerprint = prepared.fingerprint;
         let was_cached = prepared.is_cached();
+        let trim = prepared.trim;
         let req = prepared.req;
         let day = world.day;
         let sim_minute = world.sim_minute;
@@ -583,6 +588,8 @@ impl TacticalBrain {
         let prompt_bytes = req.body_bytes();
 
         // 统一的「这轮没计划」出口：把请求侧的元信息补齐，控制端照样能看到喂了什么。
+        let mut failure_kind = None;
+        let mut no_action = false;
         macro_rules! skip {
             ($source:expr, $note:expr) => {
                 skip!($source, $note, Vec::new())
@@ -599,7 +606,9 @@ impl TacticalBrain {
                         policies: Vec::new(),
                         station_ops: Vec::new(),
                         fingerprint,
-                        trim: TrimStats::default(),
+                        trim,
+                        failure_kind,
+                        no_action,
                         prompt_riders,
                         prompt_orders,
                         prompt_bytes,
@@ -614,7 +623,8 @@ impl TacticalBrain {
             PlanFetch::Json(v) => v,
             PlanFetch::Failed(e) => {
                 self.stats.failures += 1;
-                self.last_error = e.clone();
+                failure_kind = Some(e.kind());
+                self.last_error = e.to_string();
                 skip!(BrainSource::Fallback, format!("LLM 失败，回退算法：{e}"));
             }
         };
@@ -625,6 +635,7 @@ impl TacticalBrain {
             Err(e) => {
                 self.stats.failures += 1;
                 self.last_error = e.to_string();
+                failure_kind = Some(LlmFailureKind::InvalidResponse);
                 skip!(
                     BrainSource::Fallback,
                     format!("LLM 输出不符合决策协议，回退算法：{e}")
@@ -641,8 +652,14 @@ impl TacticalBrain {
 
         if verdict.is_empty() {
             let why = verdict.rejected.unwrap_or_else(|| "无有效条目".into());
-            self.stats.failures += 1;
-            self.last_error = why.clone();
+            if resp.acts.is_empty() && resp.policies.is_empty() && resp.station_ops.is_empty() {
+                no_action = true;
+                self.stats.no_action += 1;
+            } else {
+                self.stats.failures += 1;
+                failure_kind = Some(LlmFailureKind::InvalidResponse);
+                self.last_error = why.clone();
+            }
             // 丢弃明细要带出去：否则「模型说了 5 条、平台一条没执行」查不到原因。
             skip!(
                 BrainSource::Fallback,
@@ -762,7 +779,9 @@ impl TacticalBrain {
                 policies,
                 station_ops,
                 fingerprint,
-                trim: TrimStats::default(),
+                trim,
+                failure_kind,
+                no_action,
                 prompt_riders,
                 prompt_orders,
                 prompt_bytes,

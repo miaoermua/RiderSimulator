@@ -191,6 +191,14 @@ impl BrainRequest {
     /// **顺序必须确定**——`idle` / `pending` 由世界按 id 排序给出，这里再截断，
     /// 保证同样的世界状态得到同样的 prompt（否则状态指纹缓存全是无效命中）。
     pub fn build(world: &World, idle: &[RiderId], pending: &[OrderId]) -> Self {
+        Self::build_with_trim(world, idle, pending).0
+    }
+
+    pub fn build_with_trim(
+        world: &World,
+        idle: &[RiderId],
+        pending: &[OrderId],
+    ) -> (Self, TrimStats) {
         let cfg = &world.cfg;
         let sim = SimCtx {
             day: world.day,
@@ -267,8 +275,8 @@ impl BrainRequest {
             riders,
             orders,
         };
-        trim_to_budget(&mut req);
-        req
+        let trim = trim_to_budget(&mut req);
+        (req, trim)
     }
 
     /// 序列化后的字节数（预算断言与裁剪都用它）。
@@ -328,6 +336,7 @@ pub struct TrimStats {
     pub trimmed_riders: usize,
     pub trimmed_orders: usize,
     pub truncated_remarks: usize,
+    pub trimmed_episodes: usize,
 }
 
 /// 超预算时的裁剪（§2.4）。优先级：备注 → 经历 → 尾部订单 → 尾部骑手 → 硬砍。
@@ -361,7 +370,7 @@ pub fn trim_to_budget(req: &mut BrainRequest) -> TrimStats {
 
     // 经历排在订单前面：它是「这个人最近怎么样」的背景，大厅里的单才是
     // 这一轮要决策的对象。预算不够时先让人物画像变薄，不能让模型看不见单。
-    trim_episodes(req);
+    stats.trimmed_episodes = trim_episodes(req);
 
     while req.body_bytes() > MAX_PROMPT_BYTES && !req.orders.is_empty() {
         req.orders.pop();
@@ -381,7 +390,8 @@ pub fn trim_to_budget(req: &mut BrainRequest) -> TrimStats {
 ///
 /// 只砍经历、不动订单和骑手：预算不够是常态（16 个骑手就能吃满 4KB），
 /// 让「背景」去挤「决策对象」是本末倒置。
-fn trim_episodes(req: &mut BrainRequest) {
+fn trim_episodes(req: &mut BrainRequest) -> usize {
+    let mut trimmed = 0;
     while req.body_bytes() > MAX_PROMPT_BYTES {
         let victim = req
             .riders
@@ -391,10 +401,12 @@ fn trim_episodes(req: &mut BrainRequest) {
             .max_by_key(|(i, r)| (r.eps.len(), *i))
             .map(|(i, _)| i);
         let Some(i) = victim else {
-            return;
+            return trimmed;
         };
         req.riders[i].eps.remove(0);
+        trimmed += 1;
     }
+    trimmed
 }
 
 /// 订单价值：每承诺分钟能挣多少分。用于裁剪排序与去重择优。
@@ -1577,6 +1589,33 @@ mod tests {
 
     fn request(w: &World) -> BrainRequest {
         BrainRequest::build(w, &w.idle_riders(), &w.pending_orders())
+    }
+
+    #[test]
+    fn prompt_trim_stats_include_removed_rider_episodes() {
+        let mut world = world_with_orders(6);
+        for _ in 0..20 {
+            world.spawn_sim_rider();
+        }
+        let riders: Vec<_> = world.idle_riders();
+        for rid in riders {
+            for at in 0..crate::sim::rider::MAX_EPISODES as u64 {
+                push(
+                    &mut world,
+                    rid,
+                    at,
+                    EpisodeKind::Delivered,
+                    Some(1),
+                    300,
+                    &"x".repeat(crate::sim::rider::MAX_EPISODE_NOTE_CHARS),
+                );
+            }
+        }
+
+        let (request, trim) =
+            BrainRequest::build_with_trim(&world, &world.idle_riders(), &world.pending_orders());
+        assert!(trim.trimmed_episodes > 0, "经历超预算时必须计入裁剪量");
+        assert!(request.body_bytes() <= MAX_PROMPT_BYTES);
     }
 
     /// 没有经历 → 连 `eps` 键都不出现，不留 `[]` 占位。

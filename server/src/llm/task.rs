@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::sim::task::matches_any;
 
-use super::client::{LlmClient, LlmConfig, LlmError};
+use super::client::{LlmClient, LlmConfig, LlmError, LlmFailureKind};
 
 /// 判定结果的来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +37,8 @@ pub enum RulingSource {
     Keyword,
     /// LLM 输出非法，已作废并回退关键词。
     Rejected,
+    /// 请求失败后回退关键词，携带可统计的错误类别。
+    Failed(LlmFailureKind),
 }
 
 impl RulingSource {
@@ -45,6 +47,7 @@ impl RulingSource {
             RulingSource::Llm => "llm",
             RulingSource::Keyword => "keyword",
             RulingSource::Rejected => "rejected",
+            RulingSource::Failed(_) => "failed",
         }
     }
 }
@@ -176,7 +179,7 @@ impl TaskJudge {
                 tracing::debug!(error = %e, "LLM 任务判定失败，回退关键词");
                 let mut r = fallback;
                 r.reason = format!("LLM 不可用（{e}），按关键词判定");
-                r.source = RulingSource::Rejected;
+                r.source = RulingSource::Failed(e.kind());
                 return r;
             }
         };

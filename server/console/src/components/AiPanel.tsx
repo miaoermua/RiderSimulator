@@ -25,6 +25,8 @@ const LAYER_LABEL: Record<string, string> = {
   rider: "骑手 AI",
   station: "站长 AI",
   director: "烽火台 AI",
+  customer: "顾客对话",
+  task_judge: "任务裁决",
   algorithm: "算法",
   manual: "人工",
 };
@@ -139,6 +141,16 @@ export function AiPanel() {
         </Typography.Text>
       </Card>
 
+      <Card size="small" title="任务裁决请求" style={{ marginBottom: 12 }}>
+        <Typography.Text type="secondary">
+          请求 {ai.task_judge.calls} · 失败 {ai.task_judge.failures} · 回退{" "}
+          {ai.task_judge.fallbacks} · 超时 {ai.task_judge.timeouts} · 429{" "}
+          {ai.task_judge.rate_limited} · Provider {ai.task_judge.provider_errors} · JSON 错误{" "}
+          {ai.task_judge.invalid_json} · 取消/迟到{" "}
+          {ai.task_judge.cancelled}/{ai.task_judge.stale_results}
+        </Typography.Text>
+      </Card>
+
       <Card size="small" title="真人骑手接管" style={{ marginBottom: 12 }}>
         <Segmented
           block
@@ -243,7 +255,10 @@ function LayerRow({ info, disabled }: { info: AiLayerState; disabled: boolean })
         <div>{label}</div>
         <Typography.Text type="secondary">
           每 {info.interval_min} 分最多一次 · 采纳 {info.applied} / 丢弃 {info.dropped} · 回退{" "}
-          {info.fallbacks}
+          {info.fallbacks} · 超时 {info.timeouts} · 429 {info.rate_limited} · Provider{" "}
+          {info.provider_errors} · JSON 错误{" "}
+          {info.invalid_json} · 无效输出 {info.invalid_output} · 无动作 {info.no_action} ·
+          取消/迟到 {info.cancelled}/{info.stale_results}
         </Typography.Text>
       </div>
       <div className="set-ctl">
@@ -283,6 +298,14 @@ function DecisionItem({ entry }: { entry: AiDecisionEntry }) {
       </Space>
 
       {entry.note && <Typography.Text>{entry.note}</Typography.Text>}
+
+      {entry.trim &&
+        Object.values(entry.trim).some((count) => count > 0) && (
+          <Typography.Text type="secondary">
+            Prompt 裁剪：骑手 {entry.trim.riders} · 订单 {entry.trim.orders} · 备注{" "}
+            {entry.trim.remarks} · 经历 {entry.trim.episodes}
+          </Typography.Text>
+        )}
 
       {entry.ops.map((o, i) => (
         <Typography.Text key={i} type="secondary">

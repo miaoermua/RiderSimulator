@@ -52,7 +52,11 @@ pub fn tick(world: &mut World, mut input: TickInput) -> Vec<SimEvent> {
     // 0. 消费外部输入
     let ai_off = input.ai_off;
     // 托管模式「全停机」：AI 彻底不碰这一 tick（计划也一并丢掉，免得下一轮补派）。
-    world.llm_plan = if ai_off { None } else { input.llm_plan.take() };
+    world.llm_plan = if ai_off || !world.cfg.ai_batch_enabled {
+        None
+    } else {
+        input.llm_plan.take()
+    };
 
     // 1. 时钟 + 疲劳
     let day_rolled = world.advance_clock();
@@ -2140,6 +2144,30 @@ mod tests {
         };
         assert_eq!(*source, DecisionSource::Algorithm);
         assert!(!source.is_llm());
+    }
+
+    #[test]
+    fn disabling_batch_dispatch_discards_the_llm_plan_without_local_assignment() {
+        let (mut world, plan) = llm_world(42);
+        world.cfg.ai_batch_enabled = false;
+        let pending_before = world.pending_orders().len();
+
+        let events = tick(
+            &mut world,
+            TickInput {
+                llm_plan: Some(plan),
+                ..Default::default()
+            },
+        );
+
+        assert!(world.llm_plan.is_none(), "关闭派单后不能留下待执行的旧计划");
+        assert_eq!(world.pending_orders().len(), pending_before);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SimEvent::OrderClaimed { .. })),
+            "批量派单关闭时既不能执行 LLM 计划，也不能本地自动派单"
+        );
     }
 
     /// 「合适就合并」的端到端验证：**全员都在等餐、一个空闲骑手都没有**时，

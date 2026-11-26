@@ -336,7 +336,12 @@ export interface Tick {
 }
 
 /** 三层 AI 的一层。`layer` 同时也是 `AiDecision.layer` 的取值。 */
-export type AiLayerKey = "rider" | "station" | "director";
+export type AiLayerKey =
+  | "rider"
+  | "station"
+  | "director"
+  | "customer"
+  | "task_judge";
 
 /** 托管模式：真人骑手在线 / 掉线时，AI 能不能代管。 */
 export type HostMode = "off" | "simulated_only" | "auto_pilot";
@@ -355,6 +360,27 @@ export interface AiLayerState {
   dropped: number;
   /** 回退到算法的次数。 */
   fallbacks: number;
+  timeouts: number;
+  rate_limited: number;
+  provider_errors: number;
+  invalid_json: number;
+  invalid_output: number;
+  no_action: number;
+  cancelled: number;
+  stale_results: number;
+}
+
+export interface AiTaskJudgeState {
+  calls: number;
+  failures: number;
+  fallbacks: number;
+  timeouts: number;
+  rate_limited: number;
+  provider_errors: number;
+  invalid_json: number;
+  invalid_output: number;
+  cancelled: number;
+  stale_results: number;
 }
 
 export interface AiStationKpi {
@@ -386,6 +412,7 @@ export interface AiState {
     inflight: AiLayerKey | null;
   };
   layers: AiLayerState[];
+  task_judge: AiTaskJudgeState;
   station: {
     id: number;
     name: string;
@@ -593,7 +620,7 @@ export interface EventPayloads {
     fingerprint?: string;
     cached?: boolean;
     prompt_bytes?: number;
-    trim?: Record<string, unknown>;
+    trim?: { riders?: number; orders?: number; remarks?: number; episodes?: number };
     stats?: Record<string, unknown>;
   };
   /** 烽火台一轮 LLM 决策（控制端专用）。 */

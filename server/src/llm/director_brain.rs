@@ -32,7 +32,7 @@ use crate::sim::weather::Weather;
 use crate::sim::world::World;
 
 use super::brain::BrainSource;
-use super::client::{LlmClient, LlmConfig};
+use super::client::{LlmClient, LlmConfig, LlmError, LlmFailureKind};
 
 /// 叙事文本上限（字符）。日志面板一行放得下，也防止 LLM 写小作文。
 pub const MAX_NARRATE_CHARS: usize = 60;
@@ -400,7 +400,7 @@ impl PreparedWorldPlan {
         let user = user_prompt(&self.req);
         match self.client.complete_json(system, &user).await {
             Ok(v) => WorldFetch::Json(v),
-            Err(e) => WorldFetch::Failed(e.to_string()),
+            Err(e) => WorldFetch::Failed(e),
         }
     }
 }
@@ -409,7 +409,7 @@ impl PreparedWorldPlan {
 #[derive(Debug)]
 pub enum WorldFetch {
     Json(serde_json::Value),
-    Failed(String),
+    Failed(LlmError),
 }
 
 /// 烽火台一轮的结论，给控制端与日志用。
@@ -422,6 +422,8 @@ pub struct DirectorOutcome {
     pub ops: Vec<ValidatedWorldOp>,
     pub narrate: Option<String>,
     pub dropped: usize,
+    pub failure_kind: Option<LlmFailureKind>,
+    pub no_action: bool,
 }
 
 impl DirectorOutcome {
@@ -434,6 +436,8 @@ impl DirectorOutcome {
             ops: Vec::new(),
             narrate: None,
             dropped: 0,
+            failure_kind: None,
+            no_action: false,
         }
     }
 }
@@ -503,6 +507,8 @@ impl DirectorBrain {
                 ops: Vec::new(),
                 narrate: None,
                 dropped: 0,
+                failure_kind: None,
+                no_action: false,
             }
         };
 
@@ -510,7 +516,9 @@ impl DirectorBrain {
             WorldFetch::Json(v) => v,
             WorldFetch::Failed(e) => {
                 let note = format!("LLM 失败，世界参数维持原状：{e}");
-                return skip(BrainSource::Fallback, note, self);
+                let mut out = skip(BrainSource::Fallback, note, self);
+                out.failure_kind = Some(e.kind());
+                return out;
             }
         };
 
@@ -522,11 +530,17 @@ impl DirectorBrain {
             }
         };
 
+        let no_action = resp.world_ops.is_empty();
         let verdict = validate_world_ops(Some(world.weather), &resp);
         if verdict.is_empty() {
             let why = verdict.rejected.unwrap_or_else(|| "无有效世界操作".into());
             let note = format!("{why}，世界参数维持原状");
-            return skip(BrainSource::Fallback, note, self);
+            let mut out = skip(BrainSource::Fallback, note, self);
+            out.no_action = no_action;
+            if !no_action {
+                out.failure_kind = Some(LlmFailureKind::InvalidResponse);
+            }
+            return out;
         }
 
         let narrate = verdict.ops.iter().find_map(|o| match o {
@@ -555,6 +569,8 @@ impl DirectorBrain {
             model,
             latency_ms,
             dropped: verdict.dropped,
+            failure_kind: None,
+            no_action: false,
             ops: verdict.ops,
             narrate,
         }
@@ -871,9 +887,14 @@ mod tests {
             req: WorldRequest::build(&w, &[]),
             started: Instant::now(),
         };
-        let out = b.finish(prepared, WorldFetch::Failed("timeout".into()), &w);
+        let out = b.finish(
+            prepared,
+            WorldFetch::Failed(LlmError::Timeout(std::time::Duration::from_secs(12))),
+            &w,
+        );
         assert_eq!(out.source, BrainSource::Fallback);
         assert!(out.ops.is_empty());
-        assert!(b.last_error().contains("timeout"));
+        assert_eq!(out.failure_kind, Some(LlmFailureKind::Timeout));
+        assert!(b.last_error().contains("超时"));
     }
 }
