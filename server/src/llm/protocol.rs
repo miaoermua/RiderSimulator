@@ -21,6 +21,7 @@ use crate::sim::{
     OrderId, RiderId, ai,
     order::OrderStatus,
     rider::{EpisodeKind, PriceTier, RiderEpisode, RiderKind, SpeedMode},
+    station::{Station, StationKpi},
     world::World,
 };
 
@@ -48,6 +49,23 @@ pub struct BrainRequest {
     pub sim: SimCtx,
     pub riders: Vec<RiderSnap>,
     pub orders: Vec<OrderSnap>,
+    /// 共享运营上下文。Station 不单独发请求，运力失衡随 Rider 决策一起判断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<StationBrief>,
+}
+
+/// 站长共享决策所需的最小运营视图（由本地 KPI 计算，LLM 不能改写）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StationBrief {
+    pub backlog: u32,
+    pub idle_riders: u32,
+    pub active_riders: u32,
+    pub total_riders: u32,
+    pub on_time_rate: f32,
+    pub avg_hourly_cents: i64,
+    pub avg_wait_min: f32,
+    /// 积压 >= 3 且空闲骑手 <= 1。true 时才提示模型考虑 station_ops。
+    pub imbalance: bool,
 }
 
 /// 全局上下文。
@@ -269,11 +287,26 @@ impl BrainRequest {
             })
             .collect();
 
+        let station = Station::for_world(world);
+        let kpi = StationKpi::compute(world, &station);
+        let idle_riders = idle.len() as u32;
+        let station = (kpi.backlog >= 3 && idle_riders <= 1).then_some(StationBrief {
+            backlog: kpi.backlog,
+            idle_riders,
+            active_riders: kpi.active_riders,
+            total_riders: kpi.total_riders,
+            on_time_rate: kpi.on_time_rate,
+            avg_hourly_cents: kpi.avg_hourly_cents,
+            avg_wait_min: kpi.avg_wait_min,
+            imbalance: true,
+        });
+
         let mut req = Self {
             v: PROTOCOL_VERSION,
             sim,
             riders,
             orders,
+            station,
         };
         let trim = trim_to_budget(&mut req);
         (req, trim)
@@ -978,7 +1011,9 @@ pub fn system_prompt() -> &'static str {
       station_ops 每项形如 {\"op\":\"cap_rider\",\"r\":\"r5\",\"cap\":1,\"why\":\"暴雨\"}；\n\
       op 只能是 cap_rider / force_assign / force_offline / recall_training；\n\
       force_assign 要带 o（订单 id）；每个骑手一轮最多一条站长指令；\n\
-      只在确实有必要时用（连续超时、疲劳过高、积压无人接），宁缺毋滥。"
+      只在确实有必要时用（连续超时、疲劳过高、积压无人接），宁缺毋滥。\n\
+      请求里的 station 是本地算出的共享运营视图；station.imbalance=true 时，\n\
+      可以结合它给出一条站长指令，但 Station 不是独立 Agent，也不会单独发请求。"
 }
 
 /// 请求体 → 用户消息（紧凑 JSON）。
@@ -1042,6 +1077,21 @@ pub fn state_fingerprint(req: &BrainRequest) -> u64 {
     }
     for o in &req.orders {
         mix(&mut h, &format!("o{}:{}:{}", o.id, o.fee, o.left));
+    }
+    if let Some(s) = &req.station {
+        mix(
+            &mut h,
+            &format!(
+                "st{}:{}:{}:{}:{:.3}:{}:{}",
+                s.backlog,
+                s.idle_riders,
+                s.active_riders,
+                s.total_riders,
+                s.on_time_rate,
+                s.avg_hourly_cents,
+                u8::from(s.imbalance)
+            ),
+        );
     }
     h
 }

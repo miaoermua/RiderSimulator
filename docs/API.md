@@ -51,6 +51,38 @@ WS 侧的控制端令牌写在 `hello` 消息里：`hello.token = "control:<令�
 | `GET` | `/api/ai` | 读三层 AI 状态 |
 | `GET` | `/api/ai/state` | 同上，等价路径，留给只认显式路径的调用方 |
 
+#### `/api/ai` 的 `ai` 状态字段
+
+`GET /api/ai`（以及 `server_info.ai`）返回同一份 AI 状态，由 `app.rs::ai_state()` 拼装。
+**绝不含 Key**，只报 `llm_configured` / `llm_base_url` / `llm_model`。除开关、预算、
+分层计数器、站点 KPI、否决台账外，动态世界架构新增以下字段（均可向后兼容地缺省）：
+
+- `opportunities[]`：当前决策机会票据。每条含 `id` / `reason` / `label` / `layer`
+  / `subject` / `priority` / `created_min` / `expires_min` / `ready_min`
+  / `fingerprint` / `attempts` / `context` / `state`。**世界稳定时为空数组**——
+  这是「问题驱动而非轮询」的直接观测点。`state` 为 `inflight` 表示票据已随请求进入单飞槽。
+- `opportunity_gate`：问题驱动门禁是否开启（默认 true）。关掉时退回旧的纯到点轮询。
+- `decisions[]`：决策追踪（新的在前，容量 64）。每条把「触发 → 请求 → 模型 →
+  校验 → 执行 → 结局」串起来：`decision_id` / `request_id` / `opportunity_id` /
+  `trigger`（触发原因 / 上下文 / 等待时长）、`source` / `model` / `latency_ms`、
+  `validated_assignments`（或 `validated_ops`）/ `executed` / `refused` / `dropped`
+  / `policies` / `station_ops`、`outcome`。结局包括 `applied` / `validated` /
+  `no_op` / `no_action` / `request_failed` / `timed_out` / `cancelled` /
+  `execution_failed` / `fallback` / `rejected`。只存摘要，不存完整 prompt / 响应。
+  否决会把对应记录的 `outcome` 改成 `rejected`。
+- `request`：当前在飞请求详情（`layer` / `request_id` / `decision_id` /
+  `opportunity_id` / `deadline_secs`），无则 null。事件型请求（顾客 / 任务裁决）
+  没有决策链，后两个 id 为 null。
+- `last_error`：骑手层与导演层最近一次失败原因。
+- `customer`：顾客对话层的调用 / 失败 / 超时计数（它事件驱动，不在 `layers[]` 的三层轮询里）。
+
+机会由 `app.rs::observe_opportunities` 从确定性模拟状态观察得到：待单 + 空闲骑手（骑手
+派单权衡）、积压过线（导演供需失衡）、长时间无世界操作（导演停滞）。状态好转会主动
+撤销旧机会；过期机会不再触发。同一问题在 No-op / 已执行后，只要实质状态指纹不变，
+就不会再询问；失败类按 2 / 5 分钟有限重试，最多 3 次。Station 没有独立机会：
+运力失衡作为 `BrainRequest.station` 随 Rider 请求进入上下文，`station_ops` 共享同一
+请求、校验和执行链（限单 / 下线 / 召回即时执行，强派等 tick 二次校验）。
+
 ### 调度
 
 | 方法 | 路径 | 说明 |

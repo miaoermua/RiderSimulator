@@ -74,6 +74,8 @@ pub struct StationOpBrief {
     pub rider: String,
     pub detail: String,
     pub why: String,
+    /// true = 已折进 LlmPlan，必须等 tick 二次校验后才算执行。
+    pub deferred: bool,
 }
 
 /// 一轮大脑的输出。
@@ -261,6 +263,13 @@ impl Throttle {
                 std::cmp::Ordering::Equal => sim_minute.saturating_sub(m),
             },
         }
+    }
+
+    /// 请求失败 / 超时后释放小时槽，但保留当天调用次数。
+    /// 机会板仍控制有限重试与退避，不会因此变成无限重试。
+    pub fn release_request_slot(&mut self) {
+        self.last_slot = None;
+        self.last_minute = None;
     }
 
     pub fn reset(&mut self) {
@@ -469,6 +478,11 @@ impl TacticalBrain {
         self.throttle.max_calls_per_day()
     }
 
+    /// App watchdog 超时后释放小时槽；当天调用次数仍保留。
+    pub fn release_request_slot(&mut self) {
+        self.throttle.release_request_slot();
+    }
+
     pub fn last_error(&self) -> &str {
         &self.last_error
     }
@@ -622,6 +636,7 @@ impl TacticalBrain {
         let value = match fetched {
             PlanFetch::Json(v) => v,
             PlanFetch::Failed(e) => {
+                self.throttle.release_request_slot();
                 self.stats.failures += 1;
                 failure_kind = Some(e.kind());
                 self.last_error = e.to_string();
@@ -633,6 +648,7 @@ impl TacticalBrain {
         let resp: DecisionResponse = match serde_json::from_value(value) {
             Ok(r) => r,
             Err(e) => {
+                self.throttle.release_request_slot();
                 self.stats.failures += 1;
                 self.last_error = e.to_string();
                 failure_kind = Some(LlmFailureKind::InvalidResponse);
@@ -642,6 +658,21 @@ impl TacticalBrain {
                 );
             }
         };
+
+        // 空数组是明确的 No-op，不是失败。先缓存结论，再结束这一轮。
+        if resp.acts.is_empty() && resp.policies.is_empty() && resp.station_ops.is_empty() {
+            no_action = true;
+            self.stats.no_action += 1;
+            self.cache_store(fingerprint, day, sim_minute, &resp);
+            skip!(
+                if was_cached {
+                    BrainSource::Cache
+                } else {
+                    BrainSource::Llm
+                },
+                "模型判断无需干预，继续当前策略".to_string()
+            );
+        }
 
         // ②③④ 引用 / 语义 / 钳制：全在协议层，查的是**当下**的世界。
         //
@@ -656,6 +687,7 @@ impl TacticalBrain {
                 no_action = true;
                 self.stats.no_action += 1;
             } else {
+                self.throttle.release_request_slot();
                 self.stats.failures += 1;
                 failure_kind = Some(LlmFailureKind::InvalidResponse);
                 self.last_error = why.clone();
@@ -905,6 +937,7 @@ fn apply_station_ops(world: &mut World, ops: &[ValidatedStationOp]) -> Vec<Stati
                     rider: key,
                     detail: format!("上限 {cap}"),
                     why: why.clone(),
+                    deferred: false,
                 });
             }
             ValidatedStationOp::ForceOffline { rider, why } => {
@@ -919,6 +952,7 @@ fn apply_station_ops(world: &mut World, ops: &[ValidatedStationOp]) -> Vec<Stati
                     rider: key,
                     detail: "强制下线".into(),
                     why: why.clone(),
+                    deferred: false,
                 });
             }
             ValidatedStationOp::RecallTraining { rider, why } => {
@@ -930,6 +964,7 @@ fn apply_station_ops(world: &mut World, ops: &[ValidatedStationOp]) -> Vec<Stati
                     rider: key,
                     detail: "召回培训".into(),
                     why: why.clone(),
+                    deferred: false,
                 });
             }
             ValidatedStationOp::ForceAssign { order, why, .. } => {
@@ -939,6 +974,7 @@ fn apply_station_ops(world: &mut World, ops: &[ValidatedStationOp]) -> Vec<Stati
                     rider: key,
                     detail: format!("强派订单 {order}"),
                     why: why.clone(),
+                    deferred: true,
                 });
             }
         }

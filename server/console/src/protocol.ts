@@ -422,6 +422,40 @@ export interface AiState {
   /** 还能被否决的那一条决策；没有则 null。 */
   rejectable: { decision_id: number; layer: string } | null;
   reject_log: Array<{ decision_id: number; layer: string; result: string }>;
+
+  // 动态世界架构（第二阶段）：问题驱动 + 决策追踪。旧服务端没有这些字段，故全部可选。
+  /** 当前待决的问题（机会票据）。世界稳定时为空数组。 */
+  opportunities?: Array<{
+    id: number;
+    reason: string;
+    label: string;
+    layer: AiLayerKey;
+    subject: string;
+    priority: number;
+    created_min: number;
+    expires_min: number;
+    ready_min: number;
+    fingerprint: string;
+    attempts: number;
+    context: string;
+    state: "ready" | "inflight";
+  }>;
+  /** 问题驱动门禁是否开启。 */
+  opportunity_gate?: boolean;
+  /** 逐条决策追踪：触发 → 模型 → 校验 → 落地 → 结局。 */
+  decisions?: Array<Record<string, unknown>>;
+  /** 当前在飞请求的详情；没有则 null。 */
+  request?: {
+    layer: AiLayerKey;
+    request_id: number;
+    decision_id: number | null;
+    opportunity_id: number | null;
+    deadline_secs: number;
+  } | null;
+  /** 各层最近一次失败原因。 */
+  last_error?: { rider: string; director: string };
+  /** 顾客对话层统计。 */
+  customer?: { calls: number; failures: number; timeouts: number };
 }
 
 /** 上游给出的一个可用模型（`GET {base}/models`）。控制台的模型下拉靠它。 */
@@ -614,11 +648,19 @@ export interface EventPayloads {
     model?: string;
     latency_ms?: number;
     assignments?: number;
+    refused?: number;
     dropped?: number;
+    /** 拒单 / 观望明细：模型说了什么、平台为什么没采纳。 */
+    refusals?: Array<Record<string, unknown>>;
+    dropped_why?: Array<Record<string, unknown>>;
     policies?: Array<Record<string, unknown>>;
     station_ops?: Array<Record<string, unknown>>;
+    calls_today?: number;
+    max_calls_per_day?: number;
     fingerprint?: string;
     cached?: boolean;
+    /** 后端发的是 `prompt:{riders,orders,bytes}`；`prompt_bytes` 是旧字段，保留兼容。 */
+    prompt?: { riders?: number; orders?: number; bytes?: number };
     prompt_bytes?: number;
     trim?: { riders?: number; orders?: number; remarks?: number; episodes?: number };
     stats?: Record<string, unknown>;

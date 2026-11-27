@@ -195,6 +195,108 @@ export function AiPanel() {
         </Descriptions>
       </Card>
 
+      {/* 问题驱动：为什么现在值得调模型，以及每次决策后来怎么样了 */}
+      <Card
+        size="small"
+        title="决策机会"
+        style={{ marginBottom: 12 }}
+        extra={
+          <Typography.Text type="secondary">
+            {ai.opportunity_gate === false ? "门禁已关（按到点轮询）" : "有问题才调用"}
+          </Typography.Text>
+        }
+      >
+        {!ai.opportunities || ai.opportunities.length === 0 ? (
+          <Typography.Text type="secondary">
+            世界稳定，没有待决问题 —— AI 保持安静，不产生无意义调用。
+          </Typography.Text>
+        ) : (
+          <Space direction="vertical" style={{ width: "100%" }} size={4}>
+            {ai.opportunities.map((o, i) => (
+              <Space key={`${o.reason}-${o.subject}-${i}`} size={8} wrap>
+                <Tag color={LAYER_COLOR[o.layer] ?? "default"}>
+                  {LAYER_LABEL[o.layer] ?? o.layer}
+                </Tag>
+                <Typography.Text>{o.label || o.reason}</Typography.Text>
+                <Typography.Text type="secondary">
+                  {o.context} · {o.state === "inflight" ? "处理中" : "待处理"} · 已等 {o.created_min} 分 · 优先级 {o.priority}
+                </Typography.Text>
+              </Space>
+            ))}
+          </Space>
+        )}
+      </Card>
+
+      <Card size="small" title="决策追踪" style={{ marginBottom: 12 }}>
+        {!ai.decisions || ai.decisions.length === 0 ? (
+          <Typography.Text type="secondary">还没有 LLM 决策记录。</Typography.Text>
+        ) : (
+          <Timeline
+            items={ai.decisions.slice(0, 12).map((d, i) => {
+              const layer = String(d.layer ?? "");
+              const trigger = d.trigger as Record<string, unknown> | undefined;
+              const outcome = String(d.outcome ?? "");
+              const outcomeLabel: Record<string, string> = {
+                applied: "已执行",
+                validated: "已校验待执行",
+                no_op: "无需干预",
+                no_action: "无需干预",
+                request_failed: "请求失败",
+                timed_out: "超时",
+                cancelled: "已取消",
+                execution_failed: "执行失败",
+                rejected: "已否决",
+                fallback: "回退算法",
+              };
+              const color =
+                outcome === "rejected" || outcome === "execution_failed" || outcome === "timed_out"
+                  ? "red"
+                  : outcome === "fallback" || outcome === "request_failed" || outcome === "cancelled"
+                    ? "orange"
+                    : outcome === "no_op" || outcome === "no_action"
+                      ? "gray"
+                      : "green";
+              const validated = d.validated_assignments ?? d.validated_ops ?? d.applied ?? 0;
+              return {
+                key: `${String(d.decision_id)}-${i}`,
+                color,
+                children: (
+                  <Space direction="vertical" size={0}>
+                    <Space size={8} wrap>
+                      <Tag color={LAYER_COLOR[layer] ?? "default"}>
+                        {LAYER_LABEL[layer] ?? layer}
+                      </Tag>
+                      <Typography.Text strong>#{String(d.decision_id)}</Typography.Text>
+                      <Typography.Text type="secondary">
+                        {String(d.source ?? "")} · {String(d.model ?? "")} · {String(d.latency_ms ?? 0)}ms
+                      </Typography.Text>
+                      <Tag>{outcomeLabel[outcome] ?? outcome}</Tag>
+                      {d.request_id ? (
+                        <Typography.Text type="secondary">
+                          req #{String(d.request_id)} / opp #{String(d.opportunity_id ?? "—")}
+                        </Typography.Text>
+                      ) : null}
+                    </Space>
+                    {trigger && (
+                      <Typography.Text type="secondary">
+                        触发：{String(trigger.why ?? trigger.reason ?? "")}
+                        {trigger.context ? `（${String(trigger.context)}）` : ""}
+                      </Typography.Text>
+                    )}
+                    <Typography.Text type="secondary">
+                      校验 {String(validated)} · 执行 {String(d.executed ?? 0)} · 丢弃 {String(d.dropped ?? 0)}
+                      {d.refused ? ` · 拒单 ${String(d.refused)}` : ""}
+                      {d.narrates ? ` · 旁白 ${String(d.narrates)}` : ""}
+                      {d.note ? ` — ${String(d.note)}` : ""}
+                    </Typography.Text>
+                  </Space>
+                ),
+              };
+            })}
+          />
+        )}
+      </Card>
+
       <Card
         size="small"
         title="决策流"

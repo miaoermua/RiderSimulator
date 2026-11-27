@@ -526,20 +526,44 @@ impl DirectorBrain {
             Ok(r) => r,
             Err(e) => {
                 let note = format!("LLM 输出不符合世界协议：{e}");
-                return skip(BrainSource::Fallback, note, self);
+                let mut out = skip(BrainSource::Fallback, note, self);
+                out.failure_kind = Some(LlmFailureKind::InvalidJson);
+                return out;
             }
         };
 
-        let no_action = resp.world_ops.is_empty();
+        if resp.v != super::protocol::PROTOCOL_VERSION {
+            let note = format!(
+                "协议版本不符：期望 {}，收到 {}",
+                super::protocol::PROTOCOL_VERSION,
+                resp.v
+            );
+            let mut out = skip(BrainSource::Fallback, note, self);
+            out.failure_kind = Some(LlmFailureKind::InvalidResponse);
+            return out;
+        }
+
+        // 空 world_ops 是明确的无需干预，不是失败回退。
+        if resp.world_ops.is_empty() {
+            return DirectorOutcome {
+                source: BrainSource::Llm,
+                note: "模型判断无需干预，世界维持当前运营".into(),
+                model,
+                latency_ms,
+                ops: Vec::new(),
+                narrate: None,
+                dropped: 0,
+                failure_kind: None,
+                no_action: true,
+            };
+        }
+
         let verdict = validate_world_ops(Some(world.weather), &resp);
         if verdict.is_empty() {
             let why = verdict.rejected.unwrap_or_else(|| "无有效世界操作".into());
             let note = format!("{why}，世界参数维持原状");
             let mut out = skip(BrainSource::Fallback, note, self);
-            out.no_action = no_action;
-            if !no_action {
-                out.failure_kind = Some(LlmFailureKind::InvalidResponse);
-            }
+            out.failure_kind = Some(LlmFailureKind::InvalidResponse);
             return out;
         }
 

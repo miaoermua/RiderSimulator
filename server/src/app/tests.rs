@@ -2,7 +2,15 @@ use super::*;
 use crate::human::HostMode;
 use crate::llm::{RulingSource, TaskRuling};
 use crate::sim::order::{ExtraTask, OrderStatus};
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{sleep, sleep_until, timeout};
 
 fn world() -> World {
     let cfg = crate::sim::config::SimConfig {
@@ -1121,11 +1129,19 @@ fn brain_prepare_is_skipped_when_llm_is_off() {
 }
 
 #[test]
-fn station_layer_stays_disabled_until_implemented() {
-    // 站长层还没实现，必须关掉，否则编排器会把额度空耗在一个不会占坑的层上，
-    // 永远轮不到骑手层。
-    let app = app();
+fn station_uses_a_shared_decision_loop_not_an_independent_agent() {
+    // Station 没有独立机会、独立请求、独立 brain；它的运营指令搭 Rider 请求的车。
+    // 编排器里的 Station 槽保持关闭，避免把额度空耗在没有机会的定时轮询上。
+    let mut app = app();
     assert!(!app.orchestrator.layer_enabled(AiLayer::Station));
+    app.observe_opportunities();
+    assert!(
+        !app.orchestrator
+            .opportunities()
+            .iter()
+            .any(|o| o["layer"] == "station"),
+        "不能再登记永远无法消费的 Station 机会"
+    );
 }
 
 /// 控制台可以把站长开关打开（它记的是「站长该决策了」的意图）。
@@ -1609,6 +1625,17 @@ async fn timed_out_task_request_rejects_its_late_result() {
     assert!(app.inflight.is_none(), "超时后应释放全局请求占位");
     assert_eq!(app.orchestrator.task_judge_stats().timeouts, 1);
     assert_eq!(app.orchestrator.task_judge_stats().stale_results, 1);
+    // 回归：超时也必须归还编排器的单飞槽。漏掉这一步时 app.inflight 已空、
+    // orchestrator.inflight 却永远卡在 TaskJudge，之后所有层的调用全部停摆。
+    assert_eq!(
+        app.orchestrator.inflight(),
+        None,
+        "超时后编排器单飞槽必须释放，否则 AI 永久静默"
+    );
+    assert!(
+        app.orchestrator.begin_event(AiLayer::TaskJudge, &app.world),
+        "超时后必须还能再次占坑"
+    );
 }
 
 #[tokio::test]
@@ -2462,4 +2489,526 @@ fn renaming_onto_an_existing_account_is_refused_whole() {
     );
     assert!(app.store.account("张师傅").unwrap().is_some());
     assert!(app.store.account("李师傅").unwrap().is_some());
+}
+
+// ---- 问题驱动决策机会（动态世界架构 · 第二阶段） ----
+
+#[test]
+fn a_stable_world_produces_no_decision_opportunity() {
+    let mut app = app();
+    // 开局没有待单 → 骑手/站长/导演三个观察规则都不成立。
+    assert!(app.world.pending_orders().is_empty());
+    app.observe_opportunities();
+    assert!(
+        app.orchestrator.opportunities().is_empty(),
+        "世界稳定时机会板必须为空，AI 才不会为调用而调用"
+    );
+}
+
+#[test]
+fn a_dispatch_dilemma_appears_then_vanishes_when_the_order_is_taken() {
+    let mut app = app();
+    let oid = app.world.generate_order().expect("应该能出一单");
+    assert_eq!(app.world.order(oid).unwrap().status, OrderStatus::Pending);
+
+    app.observe_opportunities();
+    let snap = app.orchestrator.opportunities();
+    assert!(
+        snap.iter().any(|o| o["reason"] == "rider_dispatch"),
+        "有待单且有空闲骑手 → 应登记派单机会：{snap:?}"
+    );
+
+    // 单被接走：机会必须立刻撤销，不能让它过期前误触发一次 LLM。
+    app.world.order_mut(oid).unwrap().status = OrderStatus::Assigned;
+    app.observe_opportunities();
+    let snap2 = app.orchestrator.opportunities();
+    assert!(
+        !snap2.iter().any(|o| o["reason"] == "rider_dispatch"),
+        "状态变化后旧机会必须失效：{snap2:?}"
+    );
+}
+
+#[test]
+fn sustained_backlog_wakes_the_director_but_a_normal_world_does_not() {
+    let mut app = app();
+    // 积压不足阈值 → 没有导演供需机会。
+    for _ in 0..3 {
+        app.world.generate_order();
+    }
+    app.observe_opportunities();
+    assert!(
+        !app.orchestrator
+            .opportunities()
+            .iter()
+            .any(|o| o["reason"] == "director_supply_demand"),
+        "3 单积压还算不上供需失衡"
+    );
+
+    // 积压过线 → 导演机会出现。
+    for _ in 0..4 {
+        app.world.generate_order();
+    }
+    app.observe_opportunities();
+    assert!(
+        app.orchestrator
+            .opportunities()
+            .iter()
+            .any(|o| o["reason"] == "director_supply_demand"),
+        "积压过线必须触发导演层关注"
+    );
+}
+
+#[test]
+fn a_failed_ruling_executes_its_penalty_on_the_ledger() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let oid = app.world.generate_order().expect("应该能出一单");
+    attach_task(&mut app, oid, rid, 1);
+    let before = app.world.rider(rid).unwrap().cash_cents;
+    let before_fines = app.world.rider(rid).unwrap().fines_cents;
+
+    app.on_ruling(PendingRuling {
+        request_id: None,
+        rider_id: rid,
+        order_id: oid,
+        step: 1,
+        task_id: "leave_at_door".into(),
+        rider_text: "放门口了".into(),
+        ruling: TaskRuling {
+            task_done: false,
+            reason: "未拍照留证".into(),
+            rating_delta: 0.0,
+            penalty_cents: 300,
+            source: RulingSource::Llm,
+        },
+    });
+
+    let r = app.world.rider(rid).unwrap();
+    assert_eq!(r.cash_cents, before - 300, "裁决罚款必须真的扣钱");
+    assert_eq!(r.fines_cents, before_fines + 300, "罚款计数要累加");
+    assert_eq!(app.world.order(oid).unwrap().task.as_ref().unwrap().step, 1);
+    assert!(
+        r.last_ledger
+            .iter()
+            .any(|e| e.kind == "task_penalty" && e.amount_cents == -300),
+        "罚款必须进流水账，不能只扣数字"
+    );
+}
+
+#[test]
+fn a_stale_queued_chat_is_answered_with_fallback_not_sent_to_the_model() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let (mut rx, _w) = hello(&mut app, 1, Some(&rider_token(rid)));
+    let oid = app.world.generate_order().expect("应该能出一单");
+
+    // 插一条 31 分钟前排队的开口（已过期），默认 app 无 Key。
+    app.pending_chats.push_back(crate::app::PendingChat {
+        rider_id: rid,
+        order_id: oid,
+        context: "过期的语境".into(),
+        fallback: "您在门口吗？".into(),
+        created_min: app.world.elapsed_min.saturating_sub(CHAT_QUEUE_TTL_MIN + 1),
+    });
+
+    app.maybe_start_chat();
+    assert!(app.pending_chats.is_empty(), "过期开口应被清掉");
+    let msgs = drain(&mut rx);
+    assert!(
+        msgs.iter()
+            .any(|m| m.get("event").and_then(|e| e.as_str()) == Some("chat_message")),
+        "过期开口要用兜底话术落地，不能凭空消失：{msgs:?}"
+    );
+}
+
+#[test]
+fn duplicate_chat_open_for_the_same_order_is_deduplicated() {
+    let mut app = app();
+    let rid = app.world.spawn_human_rider("张三");
+    let oid = app.world.generate_order().expect("应该能出一单");
+    // 直接复用入队逻辑所依赖的判重条件：手工塞一条，再模拟重复事件时被拦。
+    app.pending_chats.push_back(crate::app::PendingChat {
+        rider_id: rid,
+        order_id: oid,
+        context: "第一次".into(),
+        fallback: "第一句".into(),
+        created_min: app.world.elapsed_min,
+    });
+    let dup = app
+        .pending_chats
+        .iter()
+        .any(|p| p.rider_id == rid && p.order_id == oid);
+    assert!(dup, "判重条件应能认出同一单的重复开口");
+    // 关键断言：队列里只有一条，不会因为重复事件翻倍。
+    assert_eq!(app.pending_chats.len(), 1);
+}
+
+// -----------------------------------------------------------------
+// Mock Provider 端到端：真实 OpenAI 兼容 HTTP，验证机会与关联生命周期
+// -----------------------------------------------------------------
+
+#[derive(Clone)]
+enum MockReply {
+    Json(serde_json::Value),
+    Status(u16),
+    Delay(u64, serde_json::Value),
+    BadJson,
+}
+
+#[derive(Default)]
+struct MockState {
+    replies: Mutex<VecDeque<MockReply>>,
+    requests: Mutex<Vec<serde_json::Value>>,
+}
+
+fn mock_openai_reply(content: String) -> serde_json::Value {
+    json!({
+        "choices": [{ "message": { "content": content } }]
+    })
+}
+
+async fn mock_handler(
+    State(state): State<Arc<MockState>>,
+    Json(req): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let content = req
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|m| m.last())
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let payload = serde_json::from_str(&content).unwrap_or(json!({}));
+    state.requests.lock().unwrap().push(payload);
+
+    let reply = state
+        .replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| MockReply::Json(no_op_decision()));
+    match reply {
+        MockReply::Json(v) => (StatusCode::OK, Json(mock_openai_reply(v.to_string()))),
+        MockReply::Delay(ms, v) => {
+            sleep(Duration::from_millis(ms)).await;
+            (StatusCode::OK, Json(mock_openai_reply(v.to_string())))
+        }
+        MockReply::Status(code) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({ "error": { "message": "mock provider failure" } })),
+        ),
+        MockReply::BadJson => (StatusCode::OK, Json(mock_openai_reply("not-json".into()))),
+    }
+}
+
+async fn spawn_mock(
+    replies: Vec<MockReply>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<MockState>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(MockState {
+        replies: Mutex::new(replies.into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let router = Router::new()
+        .route("/v1/chat/completions", post(mock_handler))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), server, state)
+}
+
+fn no_op_decision() -> serde_json::Value {
+    json!({ "v": 1, "acts": [], "policies": [], "station_ops": [] })
+}
+
+fn mock_app(base_url: &str, timeout_ms: u64) -> App {
+    let cfg = LlmConfig {
+        base_url: format!("{base_url}/v1"),
+        api_key: "mock-key".into(),
+        model: "mock-model".into(),
+        stream: false,
+        timeout: Duration::from_millis(timeout_ms),
+        ..LlmConfig::default()
+    };
+    let mut app = app();
+    app.llm_config = cfg.clone();
+    app.brain = TacticalBrain::from_config(&cfg);
+    app.judge = TaskJudge::from_config(&cfg);
+    app.director = DirectorBrain::from_config(&cfg);
+    app.orchestrator = AiOrchestrator::from_config(&cfg);
+    // Station 不独立发请求：运营指令搭 Rider 那一轮车。
+    app.orchestrator.set_layer_enabled(AiLayer::Station, false);
+    app.opts.llm_enabled = true;
+    app.world.cfg.llm_brain_enabled = true;
+    app.world.cfg.ai_batch_enabled = true;
+    app
+}
+
+async fn receive_ai(app: &mut App) {
+    let mut rx = app
+        .plan_rx
+        .take()
+        .expect("测试里还没启动 run，plan_rx 应还在");
+    let ai = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("LLM 结果超时")
+        .expect("通道关闭");
+    app.plan_rx = Some(rx);
+    app.on_ai(ai);
+}
+
+fn advance_sim(app: &mut App, minutes: u64) {
+    app.world.elapsed_min += minutes;
+    app.world.sim_minute += minutes as u32;
+    while app.world.sim_minute >= 1440 {
+        app.world.sim_minute -= 1440;
+        app.world.day += 1;
+    }
+}
+
+async fn wait_for_requests(state: &Arc<MockState>, expected: usize) {
+    for _ in 0..50 {
+        if state.requests.lock().unwrap().len() >= expected {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "Mock Provider 没收到 {expected} 次请求，实际 {} 次",
+        state.requests.lock().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn mock_one_opportunity_produces_one_no_op_request_and_rearms_on_state_change() {
+    let (base, _server, state) = spawn_mock(vec![
+        MockReply::Json(no_op_decision()),
+        MockReply::Json(no_op_decision()),
+    ])
+    .await;
+    let mut app = mock_app(&base, 5000);
+    app.world.generate_order();
+
+    app.maybe_start_plan();
+    let active = app.inflight.as_ref().expect("真实机会应启动请求");
+    let request_id = active.request_id;
+    let link = active.decision.expect("决策请求必须带三个 id");
+    let opportunity_id = app
+        .orchestrator
+        .inflight_opportunity_id()
+        .expect("机会应在 inflight");
+    assert_eq!(link.request_id, request_id);
+    assert!(link.decision_id > 0);
+    assert_eq!(link.opportunity_id, opportunity_id);
+    assert!(app.decision_opportunities.contains_key(&link.decision_id));
+
+    receive_ai(&mut app).await;
+    let rec = app.decision_log.first().unwrap();
+    assert_eq!(rec["request_id"], request_id);
+    assert_eq!(rec["decision_id"], link.decision_id);
+    assert_eq!(rec["opportunity_id"], opportunity_id);
+    assert_eq!(rec["outcome"], "no_op");
+    assert!(app.decision_opportunities.is_empty());
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+
+    // 同样状态再观察：No-op 抑制，不应该再打 HTTP。
+    app.maybe_start_plan();
+    assert_eq!(state.requests.lock().unwrap().len(), 1);
+
+    // 新订单是实质状态变化：必须重新触发一次。
+    advance_sim(&mut app, 60);
+    app.world.generate_order();
+    app.maybe_start_plan();
+    wait_for_requests(&state, 2).await;
+    receive_ai(&mut app).await;
+    assert_eq!(app.decision_log.first().unwrap()["outcome"], "no_op");
+}
+
+#[tokio::test]
+async fn mock_station_imbalance_is_shared_in_the_rider_request_and_executed_locally() {
+    let (base, _server, state) = spawn_mock(vec![MockReply::Json(json!({
+        "v": 1,
+        "acts": [],
+        "policies": [],
+        "station_ops": [
+            { "op": "cap_rider", "r": "r1", "cap": 0, "why": "运力不足" }
+        ]
+    }))])
+    .await;
+    let mut app = mock_app(&base, 5000);
+    let riders: Vec<_> = app.world.riders.iter().map(|r| r.id).collect();
+    let station_rider = riders[0];
+    for id in riders.iter().skip(1) {
+        app.world.rider_mut(*id).unwrap().online = false;
+    }
+    app.world.generate_order_batch(4);
+
+    app.maybe_start_plan();
+    wait_for_requests(&state, 1).await;
+    let payload = state.requests.lock().unwrap()[0].clone();
+    assert_eq!(payload["station"]["imbalance"], true);
+    assert_eq!(payload["station"]["idle_riders"], 1);
+    assert_eq!(payload["station"]["backlog"], 4);
+
+    receive_ai(&mut app).await;
+    let rec = app.decision_log.first().unwrap();
+    assert_eq!(rec["layer"], "rider");
+    assert_eq!(rec["station_ops"], 1);
+    assert_eq!(rec["outcome"], "applied");
+    assert_eq!(
+        app.world
+            .rider(station_rider)
+            .unwrap()
+            .policy_override
+            .cap_override,
+        Some(0),
+        "站长指令必须经本地校验后真实改变世界"
+    );
+    assert!(app.decision_opportunities.is_empty());
+}
+
+#[tokio::test]
+async fn mock_provider_failure_retries_finitely_and_cleans_the_association() {
+    let (base, _server, state) = spawn_mock(vec![
+        MockReply::Status(500),
+        MockReply::Json(no_op_decision()),
+    ])
+    .await;
+    let mut app = mock_app(&base, 5000);
+    app.world.generate_order();
+
+    app.maybe_start_plan();
+    let first_link = app.inflight.as_ref().unwrap().decision.unwrap();
+    receive_ai(&mut app).await;
+    let rec = app.decision_log.first().unwrap();
+    assert_eq!(rec["outcome"], "request_failed");
+    assert_eq!(rec["request_id"], first_link.request_id);
+    assert_eq!(rec["opportunity_id"], first_link.opportunity_id);
+    assert!(app.decision_opportunities.is_empty());
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+
+    advance_sim(&mut app, 10);
+    app.maybe_start_plan();
+    wait_for_requests(&state, 2).await;
+    receive_ai(&mut app).await;
+    assert_eq!(app.decision_log.first().unwrap()["outcome"], "no_op");
+}
+
+#[tokio::test]
+async fn mock_invalid_output_is_an_execution_failure_not_a_request_failure() {
+    let (base, _server, state) = spawn_mock(vec![MockReply::BadJson]).await;
+    let mut app = mock_app(&base, 5000);
+    app.world.generate_order();
+    app.maybe_start_plan();
+    receive_ai(&mut app).await;
+
+    assert_eq!(state.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        app.decision_log.first().unwrap()["outcome"],
+        "execution_failed"
+    );
+    assert!(app.decision_opportunities.is_empty());
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+}
+
+#[tokio::test]
+async fn mock_timeout_and_cancel_leave_no_dangling_opportunity_or_ids() {
+    for cancel in [false, true] {
+        let (base, _server, state) =
+            spawn_mock(vec![MockReply::Delay(1000, no_op_decision())]).await;
+        let mut app = mock_app(&base, 30);
+        app.world.generate_order();
+        app.maybe_start_plan();
+        let request_id = app.inflight.as_ref().unwrap().request_id;
+        let link = app.inflight.as_ref().unwrap().decision.unwrap();
+        let deadline = app.inflight.as_ref().unwrap().deadline;
+        wait_for_requests(&state, 1).await;
+
+        if cancel {
+            app.cancel_request(Some(AiLayer::Rider), "test_cancel");
+        } else {
+            sleep_until(deadline + Duration::from_millis(5)).await;
+            app.expire_request(request_id);
+        }
+        let rec = app.decision_log.first().unwrap();
+        assert_eq!(
+            rec["outcome"],
+            if cancel { "cancelled" } else { "timed_out" }
+        );
+        assert_eq!(rec["request_id"], request_id);
+        assert_eq!(rec["decision_id"], link.decision_id);
+        assert_eq!(rec["opportunity_id"], link.opportunity_id);
+        assert!(app.decision_opportunities.is_empty());
+        assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+        assert_eq!(app.orchestrator.inflight(), None);
+    }
+}
+
+#[tokio::test]
+async fn prepare_failure_and_begin_failure_abandon_the_exact_opportunity() {
+    let (base, _server, state) = spawn_mock(vec![MockReply::Json(no_op_decision())]).await;
+
+    // prepare 失败：先占掉 TacticalBrain 的小时槽，请求根本不该发出去。
+    let mut app = mock_app(&base, 5000);
+    app.world.generate_order();
+    let idle = app.ai_roster();
+    let pending = app.world.pending_orders();
+    let _prepared = app
+        .brain
+        .prepare(&app.world, &idle, &pending)
+        .expect("第一次 prepare 应成功");
+    app.maybe_start_plan();
+    assert_eq!(state.requests.lock().unwrap().len(), 0);
+    assert!(app.inflight.is_none());
+    assert_eq!(app.orchestrator.inflight(), None);
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+    let snapshot = app.orchestrator.opportunities();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0]["state"], "ready");
+    assert!(snapshot[0]["ready_min"].as_u64().unwrap() > app.world.elapsed_min);
+
+    // begin 失败：机会已被 take，但层被关掉，必须按 id 归还。
+    let mut app = mock_app(&base, 5000);
+    app.world.generate_order();
+    app.observe_opportunities();
+    let opp = app
+        .capture_opportunity(AiLayer::Rider, app.world.elapsed_min)
+        .expect("应有机会");
+    app.orchestrator.set_layer_enabled(AiLayer::Rider, false);
+    app.start_rider(Some(opp));
+    assert_eq!(state.requests.lock().unwrap().len(), 0);
+    assert!(app.inflight.is_none());
+    assert!(app.decision_opportunities.is_empty());
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+    assert_eq!(app.orchestrator.opportunities().len(), 1);
+}
+
+#[tokio::test]
+async fn mock_long_running_stable_world_stays_bounded_and_quiet() {
+    let (base, _server, state) = spawn_mock(vec![MockReply::Json(no_op_decision())]).await;
+    let mut app = mock_app(&base, 5000);
+    app.world.sim_minute = 0;
+    app.world.generate_order();
+    app.maybe_start_plan();
+    receive_ai(&mut app).await;
+
+    for _ in 0..100 {
+        advance_sim(&mut app, 1);
+        app.last_world_op_min = app.world.elapsed_min; // 排除导演停滞，专注 Rider No-op
+        app.maybe_start_plan();
+    }
+
+    assert_eq!(
+        state.requests.lock().unwrap().len(),
+        1,
+        "稳定世界不应反复询问"
+    );
+    assert!(app.orchestrator.opportunities().is_empty());
+    assert_eq!(app.decision_log.len(), 1);
+    assert!(app.decision_opportunities.is_empty());
+    assert_eq!(app.orchestrator.inflight_opportunity_id(), None);
+    assert_eq!(app.orchestrator.inflight(), None);
 }

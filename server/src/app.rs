@@ -21,7 +21,7 @@
 //! 2. **任务裁决同理。** 骑手说一句话，服务端立刻回一句「已收到」，
 //!    真正的判定结果稍后由 `ruling` 通道送回。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -36,10 +36,12 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::human::{self, HostMode};
 use crate::llm::{
-    AiLayer, AiOrchestrator, DirectorBrain, LayerKey, LayerModels, LlmClient, LlmConfig, ModelInfo,
-    PlanFetch, PreparedPlan, PreparedWorldPlan, RulingSource, TacticalBrain, TaskJudge, TaskRuling,
-    ValidatedWorldOp, WorldFetch,
+    AiLayer, AiOrchestrator, BrainRequest, DirectorBrain, LayerKey, LayerModels, LlmClient,
+    LlmConfig, ModelInfo, Opportunity, OpportunityReason, OpportunityVerdict, PlanFetch,
+    PreparedPlan, PreparedWorldPlan, RulingSource, TacticalBrain, TaskJudge, TaskRuling,
+    ValidatedWorldOp, WorldFetch, WorldRequest,
     customer::{ChatReply, CustomerBrain, ReplySource},
+    stable_fingerprint,
 };
 use crate::net::protocol::IncidentKind;
 use crate::net::{
@@ -157,6 +159,25 @@ struct InflightRequest {
     abort: AbortHandle,
     fallback: Option<InflightFallback>,
     task_key: Option<TaskStepKey>,
+    /// 机会 → 请求 → 决策的稳定关联；事件型请求没有决策链。
+    decision: Option<DecisionLink>,
+}
+
+/// 一次已成功启动的决策请求身份。三个 id 都不复用。
+#[derive(Debug, Clone, Copy)]
+struct DecisionLink {
+    request_id: u64,
+    decision_id: u64,
+    opportunity_id: u64,
+}
+
+/// 已校验、等待下一个本地 tick 真正执行的决策。
+#[derive(Debug, Clone, Copy)]
+struct PendingExecution {
+    link: DecisionLink,
+    layer: &'static str,
+    /// 响应阶段已经真实落地的策略 / 站长指令条数。
+    already_applied: u64,
 }
 
 /// 一个等着开口的顾客。
@@ -172,7 +193,13 @@ struct PendingChat {
     context: String,
     /// LLM 不可用时的兜底开场白（零延迟、可复现）。
     fallback: String,
+    /// 排队的绝对模拟分钟。排队期间订单可能已送达 / 改派，超时的话术就过期了。
+    created_min: u64,
 }
+
+/// 顾客开口排队的有效期（模拟分钟）。超时的一律用兜底话术落地，
+/// 不拿过期语境去问模型。
+const CHAT_QUEUE_TTL_MIN: u64 = 30;
 
 /// 后台送回来的一次顾客回应。
 #[derive(Debug)]
@@ -203,12 +230,14 @@ enum AiInbound {
     Rider {
         request_id: u64,
         decision_id: u64,
+        opportunity_id: Option<u64>,
         prepared: PreparedPlan,
         fetched: PlanFetch,
     },
     Director {
         request_id: u64,
         decision_id: u64,
+        opportunity_id: Option<u64>,
         prepared: PreparedWorldPlan,
         fetched: WorldFetch,
     },
@@ -275,6 +304,11 @@ pub struct App {
     pending_world_ops: Vec<ValidatedWorldOp>,
     /// 烽火台自己的操作史，写进下一轮 prompt（「别反复横跳」）。
     world_history: Vec<String>,
+    /// 最近一次世界操作（天气覆盖 / 佣金调整）的绝对模拟分钟。
+    ///
+    /// 给「世界长期缺少变化」这个决策机会用。只在内存、不落库——重启后从 0 算
+    /// 起，等价于「新世界刚开始观察」，不会误判成停滞。
+    last_world_op_min: u64,
     /// 真人在线时允许 AI 代管的模式（见 `human::host`）。
     host_mode: HostMode,
     /// 下一个 AI 决策 id（人工否决用它点名）。
@@ -283,6 +317,18 @@ pub struct App {
     pending_decision: Option<(u64, &'static str)>,
     /// 人工否决记录（新的在前）。控制台展示，也留给后续决策参考。
     reject_log: Vec<serde_json::Value>,
+    /// 决策追踪：从触发到落地的一条条记录（新的在前，有界）。
+    ///
+    /// 不存完整 prompt / 响应（体积与隐私），只存能回答「为什么调、模型说了什么、
+    /// 平台做了什么、结果如何」的摘要。给控制台与长期评估用。
+    decision_log: Vec<serde_json::Value>,
+    /// 已发出请求的机会，按 decision_id 精确关联（不是全局单槽）。
+    ///
+    /// 异步结果回来时凭 decision_id 取回，杜绝「上一次机会串到下一次决策」。
+    /// 请求没发出去（prepare / begin 失败）的机会不进这里，而是当场 abandon。
+    decision_opportunities: HashMap<u64, Opportunity>,
+    /// 已校验但尚未经过本地 tick 执行的决定；用来区分「建议通过」与「真的执行」。
+    pending_execution: Option<PendingExecution>,
     /// 暂停前的倍率，恢复时用。
     paused_multiplier: u32,
     /// 节拍需要重排。切档 / 对齐时钟后置位，让主循环从现在重新计时。
@@ -366,10 +412,11 @@ impl App {
             )
         };
 
-        // 三层编排器：系统里唯一的 LLM 调用出口。没 Key 就是关闭状态。
+        // 编排器：系统里唯一的 LLM 调用出口。没 Key 就是关闭状态。
         let mut orchestrator = AiOrchestrator::from_config(&llm_config);
-        // 站长层的决策（限单 / 强派）目前**搭骑手层那一轮的车**一起下发
-        // （见 `llm::protocol` 的 `station_ops`），所以编排器里不再单独占坑。
+        // Station 是共享决策闭环，不是独立 Agent：运力失衡进 Rider 请求上下文，
+        // station_ops 与骑手动作共享校验与执行链。它没有独立机会/请求，
+        // 所以编排器里的 Station 槽保持关闭，避免定时空转。
         orchestrator.set_layer_enabled(AiLayer::Station, false);
 
         let mut opts = opts;
@@ -423,10 +470,14 @@ impl App {
             pending_plan: None,
             pending_world_ops: Vec::new(),
             world_history: Vec::new(),
+            last_world_op_min: 0,
             host_mode: HostMode::default(),
             next_decision_id: 1,
             pending_decision: None,
             reject_log: Vec::new(),
+            decision_log: Vec::new(),
+            decision_opportunities: HashMap::new(),
+            pending_execution: None,
             paused_multiplier,
             beat_reset: false,
             last_brain_note: String::new(),
@@ -465,6 +516,18 @@ impl App {
         fallback: Option<InflightFallback>,
         task_key: Option<TaskStepKey>,
     ) -> bool {
+        self.register_request_linked(request_id, layer, handle, fallback, task_key, None)
+    }
+
+    fn register_request_linked(
+        &mut self,
+        request_id: u64,
+        layer: AiLayer,
+        handle: &tokio::task::JoinHandle<()>,
+        fallback: Option<InflightFallback>,
+        task_key: Option<TaskStepKey>,
+        decision: Option<DecisionLink>,
+    ) -> bool {
         if self.inflight.is_some() || self.orchestrator.inflight() != Some(layer) {
             handle.abort();
             tracing::error!(
@@ -473,6 +536,7 @@ impl App {
                 "LLM request registration violated the single-flight invariant"
             );
             self.orchestrator.record_stale(layer);
+            self.orchestrator.record_cancel(layer);
             return false;
         }
 
@@ -483,6 +547,7 @@ impl App {
             abort: handle.abort_handle(),
             fallback,
             task_key,
+            decision,
         });
         true
     }
@@ -530,6 +595,22 @@ impl App {
         self.orchestrator
             .record_failure_kind(active.layer, crate::llm::LlmFailureKind::Timeout);
         self.orchestrator.record_fallback(active.layer);
+        // 超时也是一轮的结束：必须归还编排器的单飞槽。`record_failure_kind` 只记
+        // 统计、`record_fallback` 只记回退，两者都不清 `orchestrator.inflight`。
+        // 漏掉这一步的后果是：app.inflight 已清空，但 next_due 永远看见
+        // orchestrator.inflight = Some，之后所有层的 LLM 调用全部永久停摆。
+        self.orchestrator.finish(active.layer);
+        if active.layer == AiLayer::Rider {
+            self.brain.release_request_slot();
+        }
+        if let Some(link) = active.decision {
+            self.complete_decision_link(
+                link,
+                active.layer.key(),
+                OpportunityVerdict::TimedOut,
+                "request deadline expired",
+            );
+        }
         tracing::warn!(
             request_id,
             layer = active.layer.key(),
@@ -554,6 +635,14 @@ impl App {
         };
         active.abort.abort();
         self.orchestrator.record_cancel(active.layer);
+        if let Some(link) = active.decision {
+            self.complete_decision_link(
+                link,
+                active.layer.key(),
+                OpportunityVerdict::Cancelled,
+                reason,
+            );
+        }
         tracing::info!(
             request_id = active.request_id,
             layer = active.layer.key(),
@@ -582,7 +671,38 @@ impl App {
         }
     }
 
+    fn cancel_pending_execution(&mut self, layer: &'static str, note: &str) {
+        let pending = match self.pending_execution {
+            Some(p) if p.layer == layer => {
+                self.pending_execution = None;
+                p
+            }
+            _ => return,
+        };
+        if let Some(rec) = self
+            .decision_log
+            .iter_mut()
+            .find(|r| r["decision_id"] == pending.link.decision_id)
+        {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("outcome".into(), json!(OpportunityVerdict::Cancelled.key()));
+                obj.insert("note".into(), json!(note));
+            }
+        }
+        if let Some(opp) = self
+            .decision_opportunities
+            .remove(&pending.link.decision_id)
+        {
+            self.orchestrator.finish_opportunity(
+                opp.id,
+                OpportunityVerdict::Cancelled,
+                self.world.elapsed_min,
+            );
+        }
+    }
+
     fn discard_pending_decision(&mut self, layer: &'static str) {
+        self.cancel_pending_execution(layer, "pending decision discarded");
         match layer {
             "rider" => self.pending_plan = None,
             "director" => self.pending_world_ops.clear(),
@@ -809,11 +929,16 @@ impl App {
         }
 
         // 烽火台上一轮拿到的世界操作，在这一 tick 前落地。
-        self.apply_pending_world_ops();
+        let director_applied = self.apply_pending_world_ops();
+        self.complete_pending_execution("director", director_applied);
         if matches!(self.pending_decision, Some((_, "director"))) {
             self.pending_decision = None; // 已落地，不能再撤
         }
 
+        let pending_rider_decision = self
+            .pending_execution
+            .filter(|p| p.layer == "rider")
+            .map(|p| p.link.decision_id);
         let plan = self.pending_plan.take();
         if plan.is_some() && matches!(self.pending_decision, Some((_, "rider"))) {
             self.pending_decision = None; // 已交给 tick，不能再撤
@@ -830,6 +955,31 @@ impl App {
         );
         self.tick_count += 1;
 
+        // 骑手计划在这里才真正执行。事件里出现同一 decision_id 的 LLM 决策，
+        // 才说明建议不是只「通过校验」而是真的改了世界。
+        let rider_applied = pending_rider_decision
+            .map(|decision_id| {
+                events
+                    .iter()
+                    .filter(|ev| {
+                        matches!(
+                            ev,
+                            SimEvent::AiDecision {
+                                source: DecisionSource::Llm,
+                                decision_id: id,
+                                ..
+                            } if *id == decision_id
+                        )
+                    })
+                    .map(|ev| match ev {
+                        SimEvent::AiDecision { assignments, .. } => assignments.len().max(1) as u64,
+                        _ => 0,
+                    })
+                    .sum::<u64>()
+            })
+            .unwrap_or(0);
+        self.complete_pending_execution("rider", rider_applied);
+
         // 顾客开口是**内部信号**：sim 层只负责掷骰子（可复现、零 token），
         // 「说什么」归 app 层。先收下来排队，等坑位空了再发请求——
         // **绝不在这里 await**，否则一次 HTTP 就把整个 tick 卡住了。
@@ -841,6 +991,15 @@ impl App {
                 fallback,
             } = ev
             {
+                // 同一 (骑手, 订单) 只排一个：ChatOpen 本就该一单一次，
+                // 但重复事件（重放 / 改派）不能攒成两次付费对话。
+                if self
+                    .pending_chats
+                    .iter()
+                    .any(|p| p.rider_id == *rider_id && p.order_id == *order_id)
+                {
+                    continue;
+                }
                 // 队列有上限：堆太多说明额度长期不够，与其无限增长，
                 // 不如丢掉最老的——它那份兜底开场白的时点早就过去了。
                 if self.pending_chats.len() >= 32 {
@@ -851,6 +1010,7 @@ impl App {
                     order_id: *order_id,
                     context: context.clone(),
                     fallback: fallback.clone(),
+                    created_min: self.world.elapsed_min,
                 });
             }
         }
@@ -1002,6 +1162,26 @@ impl App {
                 "layer": layer,
             })),
             "reject_log": self.reject_log,
+            // 问题驱动：当前机会板 + 决策追踪闭环（摘要，不含 prompt / Key）。
+            "opportunities": self.orchestrator.opportunities(),
+            "opportunity_gate": self.orchestrator.opportunity_gate(),
+            "decisions": self.decision_log,
+            "request": self.inflight.as_ref().map(|r| json!({
+                "layer": r.layer.key(),
+                "request_id": r.request_id,
+                "decision_id": r.decision.map(|d| d.decision_id),
+                "opportunity_id": r.decision.map(|d| d.opportunity_id).filter(|id| *id != 0),
+                "deadline_secs": r.deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f32(),
+            })),
+            "last_error": {
+                "rider": self.brain.last_error(),
+                "director": self.director.last_error(),
+            },
+            "customer": {
+                "calls": self.orchestrator.customer_stats().calls,
+                "failures": self.orchestrator.customer_stats().failures,
+                "timeouts": self.orchestrator.customer_stats().timeouts,
+            },
         })
     }
 
@@ -1021,8 +1201,8 @@ impl App {
             (AiLayer::Director, patch.director),
         ] {
             if let Some(on) = flag {
-                // 站长层搭骑手层的车（`station_ops`），不单独发请求：开了它只是
-                // 让「站长该决策了」这一轮到点时也顺带跑一轮骑手（见 `maybe_start_plan`）。
+                // Station 没有独立请求：打开开关只表示允许共享决策携带 station_ops，
+                // 不会触发一次单独 LLM 调用，也不会饿死骑手层。
                 self.orchestrator.set_layer_enabled(layer, on);
                 if !on {
                     match layer {
@@ -1068,6 +1248,7 @@ impl App {
                     _ => {}
                 }
                 self.pending_decision = None;
+                self.cancel_pending_execution(layer, "rejected by control");
                 self.reject_log.insert(
                     0,
                     json!({ "decision_id": decision_id, "layer": layer, "result": "reverted" }),
@@ -1084,6 +1265,18 @@ impl App {
         };
         // 台账只留最近 20 条。
         self.reject_log.truncate(20);
+        // 同步把追踪记录里那条决策标成 rejected——否决是决策的最终结局，
+        // 不能只躺在台账里、追踪视图却还显示 applied。
+        if let Some(rec) = self
+            .decision_log
+            .iter_mut()
+            .find(|r| r["decision_id"] == decision_id)
+            && layer.is_some()
+        {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("outcome".into(), json!("rejected"));
+            }
+        }
 
         Ok(json!({
             "ok": layer.is_some(),
@@ -1132,10 +1325,256 @@ impl App {
     // LLM 两段式
     // -----------------------------------------------------------------
 
+    /// 消费一层的一张机会，返回它供 `start_*` 绑定。
+    ///
+    /// 机会在 `take` 时进入机会板的 inflight 槽；是否真正发出请求由 `start_*` 决定。
+    /// 这里不再往全局单槽里塞摘要——那正是串线的根源。
+    fn capture_opportunity(&mut self, layer: AiLayer, now: u64) -> Option<Opportunity> {
+        self.orchestrator.take_opportunity(layer, &self.world, now)
+    }
+
+    /// 把机会摘要转成追踪用的 JSON（绑定在 decision_id 上时调用一次）。
+    fn opportunity_trigger(opp: &Opportunity, now: u64) -> serde_json::Value {
+        serde_json::json!({
+            "opportunity_id": opp.id,
+            "reason": opp.reason.key(),
+            "why": opp.reason.label(),
+            "subject": opp.subject,
+            "context": opp.context,
+            "priority": opp.priority,
+            "waited_min": now.saturating_sub(opp.created_min),
+        })
+    }
+
+    /// 写一条决策追踪记录。**按 decision_id 精确取回机会**，不再靠全局单槽猜测。
+    /// `request_id` 一并写入，使「机会 → 请求 → 决策」三者可核对。
+    fn record_decision(
+        &mut self,
+        decision_id: u64,
+        request_id: u64,
+        mut fields: serde_json::Value,
+    ) -> Option<u64> {
+        let mut opportunity_id = None;
+        if let Some(obj) = fields.as_object_mut() {
+            obj.insert("decision_id".into(), serde_json::json!(decision_id));
+            obj.insert("request_id".into(), serde_json::json!(request_id));
+            if let Some(opp) = self.decision_opportunities.get(&decision_id).cloned() {
+                opportunity_id = Some(opp.id);
+                obj.insert("opportunity_id".into(), serde_json::json!(opp.id));
+                let now = self.world.elapsed_min;
+                obj.insert("trigger".into(), Self::opportunity_trigger(&opp, now));
+            }
+            obj.insert("at_min".into(), serde_json::json!(self.world.elapsed_min));
+        }
+        self.decision_log.insert(0, fields);
+        const DECISION_LOG_CAP: usize = 64;
+        if self.decision_log.len() > DECISION_LOG_CAP {
+            self.decision_log.truncate(DECISION_LOG_CAP);
+        }
+        opportunity_id
+    }
+
+    /// 请求已有最终结局：写日志并按 opportunity_id 精确结束机会。
+    fn complete_decision_link(
+        &mut self,
+        link: DecisionLink,
+        layer: &'static str,
+        verdict: OpportunityVerdict,
+        note: impl Into<String>,
+    ) {
+        let opportunity_id = self
+            .record_decision(
+                link.decision_id,
+                link.request_id,
+                json!({
+                    "layer": layer,
+                    "source": "local",
+                    "outcome": verdict.key(),
+                    "note": note.into(),
+                }),
+            )
+            .or((link.opportunity_id != 0).then_some(link.opportunity_id));
+        if let Some(rec) = self
+            .decision_log
+            .iter_mut()
+            .find(|r| r["decision_id"] == link.decision_id)
+        {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("opportunity_id".into(), json!(link.opportunity_id));
+            }
+        }
+        if let Some(opportunity_id) = opportunity_id {
+            self.decision_opportunities.remove(&link.decision_id);
+            self.orchestrator
+                .finish_opportunity(opportunity_id, verdict, self.world.elapsed_min);
+        }
+        if self
+            .pending_execution
+            .is_some_and(|p| p.link.decision_id == link.decision_id)
+        {
+            self.pending_execution = None;
+        }
+    }
+
+    /// 日志已经写好的即时终态：取回并移除精确关联，再结束机会。
+    fn finish_recorded_decision(&mut self, decision_id: u64, verdict: OpportunityVerdict) {
+        if let Some(opp) = self.decision_opportunities.remove(&decision_id) {
+            self.orchestrator
+                .finish_opportunity(opp.id, verdict, self.world.elapsed_min);
+        }
+    }
+
+    /// 建议已通过校验，但真正的本地执行要等下一个 tick。
+    fn defer_decision_execution(
+        &mut self,
+        link: DecisionLink,
+        layer: &'static str,
+        already_applied: u64,
+    ) {
+        self.pending_execution = Some(PendingExecution {
+            link,
+            layer,
+            already_applied,
+        });
+    }
+
+    /// 本地 tick 执行完毕：把「validated」改成真实 applied / execution_failed。
+    fn complete_pending_execution(&mut self, layer: &'static str, newly_applied: u64) {
+        let pending = match self.pending_execution {
+            Some(p) if p.layer == layer => {
+                self.pending_execution = None;
+                p
+            }
+            _ => return,
+        };
+        let applied = pending.already_applied.saturating_add(newly_applied);
+        let verdict = if applied > 0 {
+            OpportunityVerdict::Applied
+        } else {
+            OpportunityVerdict::ExecutionFailed
+        };
+        if let Some(rec) = self
+            .decision_log
+            .iter_mut()
+            .find(|r| r["decision_id"] == pending.link.decision_id)
+        {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("outcome".into(), json!(verdict.key()));
+                obj.insert("executed".into(), json!(applied));
+            }
+        }
+        if let Some(opportunity_id) = self
+            .decision_opportunities
+            .get(&pending.link.decision_id)
+            .map(|o| o.id)
+        {
+            self.orchestrator
+                .finish_opportunity(opportunity_id, verdict, self.world.elapsed_min);
+        }
+        self.decision_opportunities
+            .remove(&pending.link.decision_id);
+    }
+
+    /// 观察世界，登记 / 取消决策机会。**只读世界，不改任何状态**（除了机会板）。
+    ///
+    /// 这是「问题驱动」与旧「定时轮询」的分界：这里问的不是「到点了吗」，而是
+    /// 「世界现在有没有值得判断的问题」。没有 → 机会板保持空 → 主循环里 AI 沉默；
+    /// 有 → 登记一张带原因、对象、上下文的票据，交给编排器按冷却和预算放行。
+    ///
+    /// 触发条件全部取自已有的确定性模拟状态，不掷骰子、不碰墙钟：
+    /// - 骑手：有待派单且有空闲骑手（真实接 / 拒 / 等权衡）；
+    /// - 导演：待单积压达到显著规模，或世界长时间没有操作。
+    ///
+    /// Station 没有独立票据：运力失衡进入 Rider 请求的 `station` 上下文，
+    /// `station_ops` 与骑手动作共享同一次请求、校验和执行链。
+    /// 状态好转时主动 `cancel`，避免旧机会在过期前误触发。
+    fn observe_opportunities(&mut self) {
+        let now = self.world.elapsed_min;
+        self.orchestrator.expire_opportunities(now);
+
+        let pending = self.world.pending_orders();
+        let idle = self.ai_roster();
+        let backlog = pending.len();
+
+        if backlog > 0 && !idle.is_empty() {
+            // 用完整请求的实质字段做指纹，但剔除纯时钟与倒计时，避免 No-op
+            // 仅因为时间推进就被重新询问。订单/骑手/天气/KPI 变化会换指纹。
+            let mut req = BrainRequest::build(&self.world, &idle, &pending);
+            req.sim.min = 0;
+            req.sim.tick = 0;
+            req.sim.peak = 0;
+            for order in &mut req.orders {
+                order.left = 0;
+            }
+            if let Some(station) = &mut req.station {
+                // 平均等待随墙钟自然增长，不是新的运营问题；其余 KPI 变化算实质变化。
+                station.avg_wait_min = 0.0;
+            }
+            let fingerprint = stable_fingerprint(&req);
+            let station_note = req
+                .station
+                .as_ref()
+                .filter(|s| s.imbalance)
+                .map(|s| {
+                    format!(
+                        "；运力失衡 {} 单 / {} 空闲 / {} 活跃",
+                        s.backlog, s.idle_riders, s.active_riders
+                    )
+                })
+                .unwrap_or_default();
+            let opp =
+                Opportunity::new(OpportunityReason::RiderDispatchDilemma, "dispatch", now, 30)
+                    .with_fingerprint(fingerprint)
+                    .with_context(format!(
+                        "待单 {backlog} / 空闲骑手 {}{station_note}",
+                        idle.len()
+                    ));
+            self.orchestrator.submit_opportunity(opp);
+        } else {
+            self.orchestrator
+                .cancel_opportunity(OpportunityReason::RiderDispatchDilemma, "dispatch");
+        }
+
+        // 导演层一次只观察一个最紧迫的问题，避免同一状态被两个原因连问两次。
+        const SUPPLY_DEMAND_BACKLOG: usize = 6;
+        const STAGNATION_MIN: u64 = 180;
+        let mut director_req = WorldRequest::build(&self.world, &self.world_history);
+        director_req.world.min = 0;
+        director_req.world.wx_left = None;
+        let director_fp = stable_fingerprint(&director_req);
+
+        if backlog >= SUPPLY_DEMAND_BACKLOG {
+            self.orchestrator
+                .cancel_opportunity(OpportunityReason::DirectorStagnation, "world");
+            let late = self.world.stats.orders_late;
+            let opp = Opportunity::new(OpportunityReason::DirectorSupplyDemand, "world", now, 45)
+                .with_fingerprint(director_fp)
+                .with_context(format!("积压 {backlog} / 今日超时 {late}"));
+            self.orchestrator.submit_opportunity(opp);
+        } else {
+            self.orchestrator
+                .cancel_opportunity(OpportunityReason::DirectorSupplyDemand, "world");
+            if now >= STAGNATION_MIN && now.saturating_sub(self.last_world_op_min) >= STAGNATION_MIN
+            {
+                let opp = Opportunity::new(OpportunityReason::DirectorStagnation, "world", now, 60)
+                    .with_fingerprint(director_fp)
+                    .with_context(format!(
+                        "距上次世界操作 {} 分钟",
+                        now.saturating_sub(self.last_world_op_min)
+                    ));
+                self.orchestrator.submit_opportunity(opp);
+            } else {
+                self.orchestrator
+                    .cancel_opportunity(OpportunityReason::DirectorStagnation, "world");
+            }
+        }
+    }
+
     /// 如果条件允许，占一层坑并把 HTTP 丢给后台。
     ///
-    /// 「轮到哪一层」全交给 [`AiOrchestrator::next_due`]：它统一管预算、间隔、
-    /// 并发（同一时刻只有一个在飞）。这里只负责按层的类型组装请求。
+    /// 「轮到哪一层」交给 [`AiOrchestrator::next_due_opportunistic`]：先看
+    /// [`Self::observe_opportunities`] 登记的真实问题，再看冷却 / 预算 / 并发。
+    /// 世界稳定时机会板为空，这里直接返回，AI 保持沉默。
     fn maybe_start_plan(&mut self) {
         if self.inflight.is_some() {
             return;
@@ -1147,26 +1586,24 @@ impl App {
         if self.host_mode == HostMode::Off {
             return;
         }
-        match self.orchestrator.next_due(&self.world) {
-            Some(AiLayer::Director) => self.start_director(),
-            Some(AiLayer::Rider) if self.world.cfg.ai_batch_enabled => self.start_rider(),
-            Some(AiLayer::Rider) => self.orchestrator.skip_interval(AiLayer::Rider, &self.world),
-            // 站长层**搭骑手层的车**：限单 / 强派这些 `station_ops` 跟着骑手层那一轮
-            // 请求一起下发（见 `llm::protocol`），站长自己不单独发请求。
-            //
-            // 但得记掉它的间隔——否则它会永远「到期」，`next_due` 每次都返回它，
-            // 骑手层再也轮不上（控制台把站长开关打开就会踩到）。下一 tick 自然轮到骑手。
-            Some(AiLayer::Station) => {
-                self.orchestrator
-                    .skip_interval(AiLayer::Station, &self.world);
-                if self.world.cfg.ai_batch_enabled {
-                    self.start_rider();
-                }
+        // 先观察世界、刷新机会板。
+        self.observe_opportunities();
+        let now = self.world.elapsed_min;
+        let due = self.orchestrator.next_due_opportunistic(&self.world, now);
+        match due {
+            Some(AiLayer::Director) => {
+                let opp = self.capture_opportunity(AiLayer::Director, now);
+                self.start_director(opp);
             }
-            // 顾客对话**事件驱动**，不在 `ALL` 里，永远不会从 `next_due` 冒出来。
-            // 它走 [`App::maybe_start_chat`] 那条独立入口。写出来只为让编译器满意。
-            Some(AiLayer::Customer | AiLayer::TaskJudge) => {}
-            None => {}
+            Some(AiLayer::Rider) if self.world.cfg.ai_batch_enabled => {
+                let opp = self.capture_opportunity(AiLayer::Rider, now);
+                self.start_rider(opp);
+            }
+            Some(AiLayer::Rider) => {
+                self.orchestrator.skip_interval(AiLayer::Rider, &self.world);
+            }
+            // Station 没有独立请求；Customer / TaskJudge 是事件驱动，不经过机会板。
+            Some(AiLayer::Station | AiLayer::Customer | AiLayer::TaskJudge) | None => {}
         }
     }
 
@@ -1198,8 +1635,19 @@ impl App {
     }
 
     /// 占骑手层的坑，组装一批动作 + 策略的请求。
-    fn start_rider(&mut self) {
+    ///
+    /// `opp` 是刚 take 的机会。**只有请求真的发出去了才绑定 decision_id**；
+    /// 任何提前 return 的分支都要 abandon，否则机会会悬空、触发记录会串线。
+    fn start_rider(&mut self, opp: Option<Opportunity>) {
+        let opportunity_id = opp.as_ref().map(|o| o.id);
+        let abandon = |app: &mut Self, o: Option<Opportunity>| {
+            if let Some(o) = o {
+                app.orchestrator
+                    .abandon_opportunity(o.id, app.world.elapsed_min);
+            }
+        };
         if !self.llm_allowed() || !self.world.cfg.ai_batch_enabled {
+            abandon(self, opp);
             return;
         }
         let idle = self.ai_roster();
@@ -1207,24 +1655,30 @@ impl App {
         let prepared = match self.brain.prepare(&self.world, &idle, &pending) {
             Ok(p) => p,
             Err(outcome) => {
-                // Disabled / Throttled 都属于「正常不调」，只记不给客户端刷屏
                 self.last_brain_note = outcome.note;
+                abandon(self, opp);
                 return;
             }
         };
-        // 先占坑再发请求：万一超时，这一档也不会重试到天亮。
         if !self.orchestrator.begin(AiLayer::Rider, &self.world) {
+            abandon(self, opp);
             return;
         }
         let tx = self.plan_tx.clone();
         let request_id = self.allocate_request_id();
         let decision_id = self.take_decision_id();
+        let link = DecisionLink {
+            request_id,
+            decision_id,
+            opportunity_id: opportunity_id.unwrap_or(0),
+        };
         let handle = tokio::spawn(async move {
             let fetched = prepared.request().await;
             if tx
                 .send(AiInbound::Rider {
                     request_id,
                     decision_id,
+                    opportunity_id,
                     prepared,
                     fetched,
                 })
@@ -1233,12 +1687,37 @@ impl App {
                 tracing::debug!("主循环已退出，丢弃这一轮 LLM 结果");
             }
         });
-        self.register_request(request_id, AiLayer::Rider, &handle, None, None);
+        if !self.register_request_linked(
+            request_id,
+            AiLayer::Rider,
+            &handle,
+            None,
+            None,
+            Some(link),
+        ) {
+            if let Some(o) = opp {
+                self.orchestrator
+                    .abandon_opportunity(o.id, self.world.elapsed_min);
+            }
+            return;
+        }
+        // 只有 register_request_linked 成功后才建立映射，杜绝「请求没发却串线」。
+        if let Some(o) = opp {
+            self.decision_opportunities.insert(decision_id, o);
+        }
     }
 
     /// 占烽火台层的坑，组装世界参数请求。
-    fn start_director(&mut self) {
+    fn start_director(&mut self, opp: Option<Opportunity>) {
+        let opportunity_id = opp.as_ref().map(|o| o.id);
+        let abandon = |app: &mut Self, o: Option<Opportunity>| {
+            if let Some(o) = o {
+                app.orchestrator
+                    .abandon_opportunity(o.id, app.world.elapsed_min);
+            }
+        };
         if !self.llm_allowed() {
+            abandon(self, opp);
             return;
         }
         let history = self.world_history.clone();
@@ -1246,21 +1725,29 @@ impl App {
             Ok(p) => p,
             Err(outcome) => {
                 self.last_brain_note = outcome.note;
+                abandon(self, opp);
                 return;
             }
         };
         if !self.orchestrator.begin(AiLayer::Director, &self.world) {
+            abandon(self, opp);
             return;
         }
         let tx = self.plan_tx.clone();
         let request_id = self.allocate_request_id();
         let decision_id = self.take_decision_id();
+        let link = DecisionLink {
+            request_id,
+            decision_id,
+            opportunity_id: opportunity_id.unwrap_or(0),
+        };
         let handle = tokio::spawn(async move {
             let fetched = prepared.request().await;
             if tx
                 .send(AiInbound::Director {
                     request_id,
                     decision_id,
+                    opportunity_id,
                     prepared,
                     fetched,
                 })
@@ -1269,7 +1756,23 @@ impl App {
                 tracing::debug!("主循环已退出，丢弃这一轮 LLM 结果");
             }
         });
-        self.register_request(request_id, AiLayer::Director, &handle, None, None);
+        if !self.register_request_linked(
+            request_id,
+            AiLayer::Director,
+            &handle,
+            None,
+            None,
+            Some(link),
+        ) {
+            if let Some(o) = opp {
+                self.orchestrator
+                    .abandon_opportunity(o.id, self.world.elapsed_min);
+            }
+            return;
+        }
+        if let Some(o) = opp {
+            self.decision_opportunities.insert(decision_id, o);
+        }
     }
 
     /// 分配一个决策 id。**单调递增**，控制台凭它否决某一条具体决策。
@@ -1285,15 +1788,17 @@ impl App {
             AiInbound::Rider {
                 request_id,
                 decision_id,
+                opportunity_id,
                 prepared,
                 fetched,
-            } => self.on_plan(request_id, decision_id, prepared, fetched),
+            } => self.on_plan(request_id, decision_id, opportunity_id, prepared, fetched),
             AiInbound::Director {
                 request_id,
                 decision_id,
+                opportunity_id,
                 prepared,
                 fetched,
-            } => self.on_world_plan(request_id, decision_id, prepared, fetched),
+            } => self.on_world_plan(request_id, decision_id, opportunity_id, prepared, fetched),
         }
     }
 
@@ -1301,6 +1806,7 @@ impl App {
         &mut self,
         request_id: u64,
         decision_id: u64,
+        opportunity_id: Option<u64>,
         prepared: PreparedPlan,
         fetched: PlanFetch,
     ) {
@@ -1308,6 +1814,16 @@ impl App {
             return;
         }
         if !self.llm_allowed() || !self.world.cfg.ai_batch_enabled {
+            self.complete_decision_link(
+                DecisionLink {
+                    request_id,
+                    decision_id,
+                    opportunity_id: opportunity_id.unwrap_or(0),
+                },
+                AiLayer::Rider.key(),
+                OpportunityVerdict::Cancelled,
+                "dispatch disabled before result was applied",
+            );
             tracing::info!(
                 request_id,
                 "discarded Rider result after dispatch was disabled"
@@ -1326,8 +1842,8 @@ impl App {
                 .finish(prepared, fetched, &mut self.world, &idle, &pending, &hosted);
         self.last_brain_note = format!("[{}] {}", outcome.source.as_str(), outcome.note);
 
-        // 编排器统一记账：回退、采纳、丢弃。
-        if outcome.source == crate::llm::BrainSource::Fallback {
+        // 编排器统一记账：No-op 是正常结论，不能算失败回退。
+        if outcome.source == crate::llm::BrainSource::Fallback && !outcome.no_action {
             self.orchestrator.record_fallback(AiLayer::Rider);
         }
         if let Some(kind) = outcome.failure_kind {
@@ -1336,13 +1852,65 @@ impl App {
         if outcome.no_action {
             self.orchestrator.record_no_action(AiLayer::Rider);
         }
-        // 丢弃数用 `outcome.dropped`（协议层 + tick 层合并后的条数）：
-        // 只数 tick 层会和下面 `dropped_why` 的条数对不上，等于又造一个黑洞。
         self.orchestrator.record_verdict(
             AiLayer::Rider,
             outcome.verdict.assignments.len() as u64,
             outcome.dropped.len() as u64,
         );
+
+        let already_applied = outcome.policies.len() as u64
+            + outcome.station_ops.iter().filter(|o| !o.deferred).count() as u64;
+        let rider_verdict = if outcome.no_action {
+            OpportunityVerdict::NoOp
+        } else if outcome.source == crate::llm::BrainSource::Fallback {
+            match outcome.failure_kind {
+                Some(crate::llm::LlmFailureKind::Timeout) => OpportunityVerdict::TimedOut,
+                Some(
+                    crate::llm::LlmFailureKind::Provider | crate::llm::LlmFailureKind::RateLimited,
+                ) => OpportunityVerdict::RequestFailed,
+                Some(
+                    crate::llm::LlmFailureKind::InvalidJson
+                    | crate::llm::LlmFailureKind::InvalidResponse,
+                ) => OpportunityVerdict::ExecutionFailed,
+                None => OpportunityVerdict::ExecutionFailed,
+            }
+        } else if plan.is_some() || already_applied > 0 {
+            OpportunityVerdict::Applied
+        } else if !outcome.dropped.is_empty() {
+            OpportunityVerdict::ExecutionFailed
+        } else {
+            OpportunityVerdict::NoOp
+        };
+        let link = DecisionLink {
+            request_id,
+            decision_id,
+            opportunity_id: opportunity_id.unwrap_or(0),
+        };
+        let deferred = plan.is_some() && rider_verdict == OpportunityVerdict::Applied;
+        let applied = outcome.verdict.assignments.len();
+        let refused = outcome.verdict.refusals.len();
+        self.record_decision(
+            decision_id,
+            request_id,
+            json!({
+                "layer": "rider",
+                "source": outcome.source.as_str(),
+                "note": outcome.note,
+                "model": outcome.model,
+                "latency_ms": outcome.latency_ms,
+                "validated_assignments": applied,
+                "refused": refused,
+                "policies": outcome.policies.len(),
+                "station_ops": outcome.station_ops.len(),
+                "dropped": outcome.dropped.len(),
+                "outcome": if deferred { "validated" } else { rider_verdict.key() },
+            }),
+        );
+        if deferred {
+            self.defer_decision_execution(link, "rider", already_applied);
+        } else {
+            self.finish_recorded_decision(decision_id, rider_verdict);
+        }
 
         if outcome.source != crate::llm::BrainSource::Disabled {
             let stats = self.brain.stats();
@@ -1370,6 +1938,7 @@ impl App {
                         "rider": o.rider,
                         "detail": o.detail,
                         "why": o.why,
+                        "deferred": o.deferred,
                     })
                 })
                 .collect();
@@ -1481,6 +2050,7 @@ impl App {
         &mut self,
         request_id: u64,
         decision_id: u64,
+        opportunity_id: Option<u64>,
         prepared: PreparedWorldPlan,
         fetched: WorldFetch,
     ) {
@@ -1488,6 +2058,16 @@ impl App {
             return;
         }
         if !self.llm_allowed() {
+            self.complete_decision_link(
+                DecisionLink {
+                    request_id,
+                    decision_id,
+                    opportunity_id: opportunity_id.unwrap_or(0),
+                },
+                AiLayer::Director.key(),
+                OpportunityVerdict::Cancelled,
+                "LLM disabled before result was applied",
+            );
             tracing::info!(
                 request_id,
                 "discarded Director result after LLM was disabled"
@@ -1498,7 +2078,7 @@ impl App {
         let outcome = self.director.finish(prepared, fetched, &self.world);
         self.last_brain_note = format!("[{}] {}", outcome.source.as_str(), outcome.note);
 
-        if outcome.source == crate::llm::BrainSource::Fallback {
+        if outcome.source == crate::llm::BrainSource::Fallback && !outcome.no_action {
             self.orchestrator.record_fallback(AiLayer::Director);
         }
         if let Some(kind) = outcome.failure_kind {
@@ -1515,6 +2095,60 @@ impl App {
             .count() as u64;
         self.orchestrator
             .record_verdict(AiLayer::Director, changes, outcome.dropped as u64);
+
+        let director_verdict = if outcome.no_action {
+            OpportunityVerdict::NoOp
+        } else if outcome.source == crate::llm::BrainSource::Fallback {
+            match outcome.failure_kind {
+                Some(crate::llm::LlmFailureKind::Timeout) => OpportunityVerdict::TimedOut,
+                Some(
+                    crate::llm::LlmFailureKind::Provider | crate::llm::LlmFailureKind::RateLimited,
+                ) => OpportunityVerdict::RequestFailed,
+                Some(
+                    crate::llm::LlmFailureKind::InvalidJson
+                    | crate::llm::LlmFailureKind::InvalidResponse,
+                ) => OpportunityVerdict::ExecutionFailed,
+                None => OpportunityVerdict::ExecutionFailed,
+            }
+        } else if !outcome.ops.is_empty() {
+            OpportunityVerdict::Applied
+        } else if outcome.dropped > 0 {
+            OpportunityVerdict::ExecutionFailed
+        } else {
+            OpportunityVerdict::NoOp
+        };
+        let link = DecisionLink {
+            request_id,
+            decision_id,
+            opportunity_id: opportunity_id.unwrap_or(0),
+        };
+        let deferred = !outcome.ops.is_empty() && director_verdict == OpportunityVerdict::Applied;
+        let narrates = outcome
+            .ops
+            .iter()
+            .filter(|o| matches!(o, ValidatedWorldOp::Narrate(_)))
+            .count();
+        self.record_decision(
+            decision_id,
+            request_id,
+            json!({
+                "layer": "director",
+                "source": outcome.source.as_str(),
+                "note": outcome.note,
+                "model": outcome.model,
+                "latency_ms": outcome.latency_ms,
+                "validated_ops": outcome.ops.len(),
+                "world_changes": changes,
+                "narrates": narrates,
+                "dropped": outcome.dropped,
+                "outcome": if deferred { "validated" } else { director_verdict.key() },
+            }),
+        );
+        if deferred {
+            self.defer_decision_execution(link, "director", 0);
+        } else {
+            self.finish_recorded_decision(decision_id, director_verdict);
+        }
 
         if outcome.source != crate::llm::BrainSource::Disabled {
             let ops: Vec<_> = outcome
@@ -1565,9 +2199,9 @@ impl App {
     ///
     /// **这是烽火台唯一能改到世界的地方**——它只动全局参数（天气 / 佣金）与旁白，
     /// 永远碰不到具体的人和单。
-    fn apply_pending_world_ops(&mut self) {
+    fn apply_pending_world_ops(&mut self) -> u64 {
         if self.pending_world_ops.is_empty() {
-            return;
+            return 0;
         }
         let ops = std::mem::take(&mut self.pending_world_ops);
         let mut events: Vec<SimEvent> = Vec::new();
@@ -1586,6 +2220,7 @@ impl App {
                         });
                         self.world_history
                             .push(format!("set_weather={} ({why})", weather.code()));
+                        self.last_world_op_min = self.world.elapsed_min;
                     }
                 }
                 ValidatedWorldOp::SetCommission { rate, why } => {
@@ -1597,6 +2232,7 @@ impl App {
                     });
                     self.world_history
                         .push(format!("set_commission={rate:.2} ({why})"));
+                    self.last_world_op_min = self.world.elapsed_min;
                 }
                 ValidatedWorldOp::Narrate(text) => {
                     events.push(SimEvent::Narration {
@@ -1614,6 +2250,7 @@ impl App {
         }
 
         self.publish(&events);
+        events.len() as u64
     }
 
     // -----------------------------------------------------------------
@@ -3781,6 +4418,18 @@ impl App {
     /// 额度，这是当初明确接受的取舍。挤不下时**不做替换**——顾客退回一句兜底
     /// 话术，骑手照样能正常跑单。
     fn maybe_start_chat(&mut self) {
+        // 排太久的开口语境已经过期（订单可能已送达 / 改派）：先把它们
+        // 用兜底话术落地，绝不拿旧语境去花一次模型调用。
+        let now = self.world.elapsed_min;
+        while self
+            .pending_chats
+            .front()
+            .is_some_and(|p| now.saturating_sub(p.created_min) > CHAT_QUEUE_TTL_MIN)
+        {
+            if let Some(p) = self.pending_chats.pop_front() {
+                self.open_chat(p.order_id, p.fallback);
+            }
+        }
         if self.pending_chats.is_empty() {
             return;
         }
@@ -3792,8 +4441,13 @@ impl App {
         if self.inflight.is_some() {
             return; // 有别的在飞，下一 tick 再来
         }
-        if !self.orchestrator.begin(AiLayer::Customer, &self.world) {
-            // 额度用完：兜底落地，别让顾客永远哑着。
+        // 用 begin_event 而非 begin：顾客对话是低优先级事件型请求，
+        // 不该抢走已经到期的定时层（Director/Station/Rider）的坑位。
+        if !self
+            .orchestrator
+            .begin_event(AiLayer::Customer, &self.world)
+        {
+            // 额度用完或高优先级层到期：兜底落地，别让顾客永远哑着。
             self.flush_chat_fallbacks();
             return;
         }
@@ -4151,6 +4805,38 @@ impl App {
                 step: r.step,
                 task_id: r.task_id.clone(),
             });
+
+            // 判定给的扣分要真的落到账上。`TaskRuling::sanitize` 已把 penalty 夹到
+            // [0,500]，这里走与罚单完全相同的 economy 路径：扣钱、记流水、掉情绪、
+            // 写 ledger，并给控制端一条财务事件。`0` 时什么都不做。
+            let penalty = r.ruling.penalty_cents.max(0);
+            if penalty > 0 {
+                let cfg = self.world.cfg.clone();
+                let now_min = self.world.elapsed_min;
+                let rider_id = r.rider_id;
+                let order_id = r.order_id;
+                let reason = format!("附加任务未达标：{}", r.ruling.reason);
+                if let Some(rider) = self.world.rider_mut(rider_id) {
+                    economy::issue_fine(
+                        rider,
+                        &cfg,
+                        penalty,
+                        "task_penalty",
+                        reason.clone(),
+                        Some(order_id),
+                        now_min,
+                    );
+                    let (takehome, hourly) = (rider.takehome_cents(), rider.hourly_wage_cents());
+                    events.push(SimEvent::RiderFinance {
+                        rider_id,
+                        delta_cents: -penalty,
+                        kind: "task_penalty".into(),
+                        reason,
+                        takehome_cents: takehome,
+                        hourly_wage_cents: hourly,
+                    });
+                }
+            }
         }
         self.pending_task_steps.remove(&key);
 

@@ -815,6 +815,37 @@ impl Rider {
         1.0 - lazy * (1.0 - cfg.mood.lazy_speed_min.clamp(0.1, 1.0))
     }
 
+    /// **近期经历对接单门槛的调节**（角色连续性的本地落点）。
+    ///
+    /// 经历不该只是提示词里的装饰。这里让「刚被罚过」的骑手变得更谨慎（门槛上浮），
+    /// 「刚连续送达」的骑手更有底气（门槛略降）——过去的真实后果影响未来的判断。
+    ///
+    /// 约束，故意做得很克制：
+    /// - **完全本地、确定性**，不经过 LLM——随机性绝不能从模型来；
+    /// - 只看 `episodes` 里带真实金额的事件（罚款为负、送达为正），不虚构；
+    /// - 幅度夹在 `[0.90, 1.15]`，经历只能"推一把"，不能主导决策；
+    /// - 跟随 `mood.enabled`：情绪规则关掉时整套性格延续都不生效，
+    ///   保证关闭 AI / 情绪的世界与从前逐位一致。
+    pub fn episode_experience_factor(&self, cfg: &SimConfig) -> f32 {
+        if !cfg.mood.enabled || self.episodes.is_empty() {
+            return 1.0;
+        }
+        let mut fines_cents = 0i64;
+        let mut delivered = 0u32;
+        for ep in &self.episodes {
+            match ep.kind {
+                EpisodeKind::Fined => fines_cents += ep.delta_cents.abs(),
+                EpisodeKind::Delivered => delivered += 1,
+                _ => {}
+            }
+        }
+        // 罚款：每 500 分（5 元）推高 0.03，封顶 +0.15。
+        // 送达：每单降低 0.01，封顶 -0.10。两者相抵后夹在 [0.90, 1.15]。
+        let up = (fines_cents as f32 / 500.0) * 0.03;
+        let down = delivered as f32 * 0.01;
+        (1.0 + up - down).clamp(0.90, 1.15)
+    }
+
     /// 情绪变动。**统一入口**：所有加减都走这里，才能保证钳在 0~1。
     pub fn shift_mood(&mut self, delta: f32, cfg: &SimConfig) {
         if !cfg.mood.enabled {
@@ -839,9 +870,9 @@ impl Rider {
 
     /// 当前生效的接单时薪门槛（分/小时）。
     ///
-    /// 四层倍率叠加：`骑手基准 × 高峰系数 × LLM 单价档位倍率 × 懒惰上浮`。
-    /// 默认档位是 `Normal`（×1.0）、情绪正常时懒惰系数为 0，
-    /// 所以 LLM 与情绪都关闭 / 无感时，结果与从前完全一致。
+    /// 五层倍率叠加：`骑手基准 × 高峰 × LLM 单价档位 × 懒惰 × 近期经历`。
+    /// 默认档位 `Normal`（×1.0）、情绪正常时懒惰为 0、无经历时经历因子为 1.0，
+    /// 所以 LLM / 情绪 / 经历都无感时，结果与从前完全一致。
     pub fn effective_threshold_cents_hour(&self, is_peak: bool, cfg: &SimConfig) -> f32 {
         let base = self.strategy.accept_threshold_cents_hour as f32;
         let peak = if is_peak {
@@ -850,7 +881,8 @@ impl Rider {
             1.0
         };
         let lazy = 1.0 + self.laziness(cfg) * (cfg.mood.lazy_threshold_max.max(1.0) - 1.0);
-        base * peak * self.policy_override.price_tier.multiplier() * lazy
+        let experience = self.episode_experience_factor(cfg);
+        base * peak * self.policy_override.price_tier.multiplier() * lazy * experience
     }
 
     /// 当前生效的背单上限。**永远不能超过 `cfg.backorder.max_held`。**
@@ -1323,5 +1355,70 @@ mod tests {
             json.contains("\"delivered\""),
             "类型的对外码是 snake_case，不是 Debug 名"
         );
+    }
+
+    #[test]
+    fn recent_fines_make_a_rider_more_selective_and_deliveries_less() {
+        let cfg = SimConfig::default();
+        let mut r = rider(&cfg);
+        let baseline = r.effective_threshold_cents_hour(false, &cfg);
+
+        // 刚被罚过 1000 分（10 元）：门槛应上浮。
+        r.push_episode(RiderEpisode::new(
+            10,
+            EpisodeKind::Fined,
+            None,
+            -1000,
+            "闯红灯罚款",
+        ));
+        let after_fine = r.effective_threshold_cents_hour(false, &cfg);
+        assert!(
+            after_fine > baseline,
+            "罚款经历应抬高接单门槛：{baseline} -> {after_fine}"
+        );
+
+        // 连续送达 5 单：门槛回落到基线以下（信心恢复）。
+        for i in 0..5 {
+            r.push_episode(RiderEpisode::new(
+                11 + i,
+                EpisodeKind::Delivered,
+                None,
+                800,
+                "准时送达",
+            ));
+        }
+        let after_wins = r.effective_threshold_cents_hour(false, &cfg);
+        assert!(
+            after_wins < baseline,
+            "连续送达应降低门槛：{baseline} -> {after_wins}"
+        );
+    }
+
+    #[test]
+    fn experience_factor_is_bounded_and_disabled_with_mood() {
+        let cfg = SimConfig::default();
+        let mut r = rider(&cfg);
+        // 塞满罚款经历：因子也不能超过 1.15。
+        for i in 0..MAX_EPISODES {
+            r.push_episode(RiderEpisode::new(
+                i as u64,
+                EpisodeKind::Fined,
+                None,
+                -100000,
+                "巨额罚款",
+            ));
+        }
+        let f = r.episode_experience_factor(&cfg);
+        assert!((1.0..=1.15).contains(&f), "经历因子必须夹在上限内：{f}");
+
+        // 情绪规则关掉：性格延续整套不生效，保证与旧世界逐位一致。
+        let cfg_off = SimConfig {
+            mood: crate::sim::config::MoodRules {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(r.episode_experience_factor(&cfg_off), 1.0);
     }
 }

@@ -34,6 +34,7 @@ use crate::sim::world::World;
 use super::{
     brain::Throttle,
     client::{LlmClient, LlmConfig},
+    opportunity::{Opportunity, OpportunityBoard, OpportunityReason, OpportunityVerdict},
 };
 
 /// 一天的跨层总调用预算。默认 96 次——够三层按间隔各跑一阵，又不至于烧穿配额。
@@ -191,6 +192,12 @@ pub struct AiOrchestrator {
     layer_stats: [LayerStats; 5],
     /// 最近一次的说明，给控制端。
     last_note: String,
+    /// 问题驱动的机会登记板。世界稳定时它是空的 → `next_due_opportunistic` 返回
+    /// `None`，AI 保持安静。它只持有轻量票据，payload 仍在各 brain 里现算。
+    opportunities: OpportunityBoard,
+    /// 是否启用「问题驱动门禁」。默认开；关掉时 `next_due_opportunistic` 退回
+    /// 旧的纯到点逻辑（兼容旧行为 / 便于对照）。
+    opportunity_gate: bool,
 }
 
 impl std::fmt::Debug for AiOrchestrator {
@@ -221,6 +228,8 @@ impl AiOrchestrator {
             max_calls_per_day,
             layer_stats: [LayerStats::default(); 5],
             last_note: String::new(),
+            opportunities: OpportunityBoard::default(),
+            opportunity_gate: true,
         }
     }
 
@@ -319,6 +328,7 @@ impl AiOrchestrator {
         self.calls_today = 0;
         self.layer_stats = [LayerStats::default(); 5];
         self.last_note.clear();
+        self.opportunities.clear();
     }
 
     /// **这一 tick 该不该调？调哪一层？** 只读判断，可以在 tick 循环里放心调。
@@ -349,11 +359,117 @@ impl AiOrchestrator {
         t.minutes_since_last(world.day, world.sim_minute) >= layer.min_interval_min()
     }
 
+    // ---- 问题驱动决策机会 -------------------------------------------------
+
+    /// 是否启用问题驱动门禁（默认开）。
+    pub fn opportunity_gate(&self) -> bool {
+        self.opportunity_gate
+    }
+
+    pub fn set_opportunity_gate(&mut self, on: bool) {
+        self.opportunity_gate = on;
+    }
+
+    /// 机会板的只读视图（控制端展示；最新在最前）。
+    pub fn opportunities(&self) -> Vec<serde_json::Value> {
+        self.opportunities.snapshot()
+    }
+
+    /// 登记一张机会票据。返回的 bool 表示是否新增（false = 合并进已有）。
+    pub fn submit_opportunity(&mut self, opp: Opportunity) -> bool {
+        self.opportunities.submit(opp)
+    }
+
+    /// 世界状态变化后取消一张机会。
+    pub fn cancel_opportunity(&mut self, reason: OpportunityReason, subject: &str) -> bool {
+        self.opportunities.cancel(reason, subject)
+    }
+
+    /// 清掉过期机会。返回清理数量。
+    pub fn expire_opportunities(&mut self, now_min: u64) -> usize {
+        self.opportunities.expire(now_min)
+    }
+
+    /// **问题驱动版调度**：只有「有真实机会 + 过了冷却 + 预算/并发允许」才返回一层。
+    ///
+    /// 与 [`Self::next_due`] 的差别是：后者只要到点就返回，世界再平静也会调；
+    /// 这里在世界稳定（机会板空）时返回 `None`，AI 保持沉默。`min_interval_min`
+    /// 从「触发源」降级为「冷却」——两次真实决策之间的最短间隔，防抖而非找活干。
+    ///
+    /// 门禁关掉时退回 `next_due`，保留旧行为便于对照与排障。
+    pub fn next_due_opportunistic(&self, world: &World, now_min: u64) -> Option<AiLayer> {
+        if !self.opportunity_gate {
+            return self.next_due(world);
+        }
+        self.client.as_ref()?;
+        if self.inflight.is_some() {
+            return None;
+        }
+        if self.calls_today_for(world.day) >= self.max_calls_per_day {
+            return None;
+        }
+        // 按层优先级顺序（Director > Station > Rider）找第一张就绪的机会。
+        AiLayer::ALL.into_iter().find(|&l| {
+            if !self.enabled[l.index()] {
+                return false;
+            }
+            let since = self.throttles[l.index()].minutes_since_last(world.day, world.sim_minute);
+            self.opportunities
+                .has_ready(l, l.min_interval_min(), since, now_min)
+        })
+    }
+
+    /// 消费一张就绪机会，返回它携带的触发原因/上下文，给决策追踪用。
+    /// 应当在 `next_due_opportunistic` 返回该层、且 `begin` 成功之后调用。
+    pub fn take_opportunity(
+        &mut self,
+        layer: AiLayer,
+        world: &World,
+        now_min: u64,
+    ) -> Option<Opportunity> {
+        let since = self.throttles[layer.index()].minutes_since_last(world.day, world.sim_minute);
+        self.opportunities
+            .take_ready(layer, layer.min_interval_min(), since, now_min)
+    }
+
+    /// 当前在飞机会的 id。决策追踪用它精确关联，杜绝串线。
+    pub fn inflight_opportunity_id(&self) -> Option<u64> {
+        self.opportunities.inflight_id()
+    }
+
+    /// 机会随请求结束：**按结果写入抑制表**。
+    ///
+    /// 必须在请求有最终结局时调用（成功落地 / No-op / 超时 / 取消）。
+    /// `cooldown` 由调用方按结局给：NoOp/Applied 长、Failed 短。
+    pub fn finish_opportunity(
+        &mut self,
+        opportunity_id: u64,
+        verdict: OpportunityVerdict,
+        now_min: u64,
+    ) -> Option<u64> {
+        self.opportunities.finish(opportunity_id, verdict, now_min)
+    }
+
+    /// 请求没发出去（prepare / begin 失败）：按 id 归还机会并有限退避。
+    pub fn abandon_opportunity(&mut self, opportunity_id: u64, now_min: u64) -> Option<u64> {
+        self.opportunities.abandon(opportunity_id, now_min)
+    }
+
+    pub fn suppressed_opportunities(&self) -> u64 {
+        self.opportunities.suppressed_count()
+    }
+
     /// 占坑：标记某层开始调，并扣一次总额度。**必须在真正发请求之前调用**——
     /// 否则一次超时会导致同一间隔内反复重试。
     ///
     /// 返回 `false` 表示这次没占上（已有在飞请求，或预算用完），调用方应放弃。
     pub fn begin(&mut self, layer: AiLayer, world: &World) -> bool {
+        // 事件型入口（Customer / TaskJudge）直接走 begin，绕过了 layer_due 里的
+        // enabled 检查。关掉的层必须在闸门这里就被挡住，否则控制台关掉某一层
+        // 后它仍能占坑、扣预算、发请求。
+        if !self.enabled[layer.index()] {
+            return false;
+        }
         if self.inflight.is_some() {
             return false;
         }
@@ -681,6 +797,15 @@ mod tests {
             orch.set_layer_enabled(l, false);
         }
         assert_eq!(orch.next_due(&w), None);
+
+        // 事件型入口绕过 layer_due 直接调 begin / begin_event，闸门也必须拦住。
+        // 否则控制台关掉一层后，它仍能占坑、扣预算、发请求。
+        // TaskJudge 不在 ALL 里，得单独关掉才能验证它的 begin_event 同样被拦。
+        orch.set_layer_enabled(AiLayer::TaskJudge, false);
+        assert!(!orch.begin(AiLayer::Rider, &w));
+        assert!(!orch.begin_event(AiLayer::TaskJudge, &w));
+        assert_eq!(orch.inflight(), None);
+        assert_eq!(orch.calls_today(w.day), 0);
     }
 
     /// 站长层「搭车」时靠 `skip_interval` 记掉自己的间隔：
@@ -720,5 +845,93 @@ mod tests {
             assert_eq!(AiLayer::from_key(l.key()), Some(l));
         }
         assert_eq!(AiLayer::from_key("nonsense"), None);
+    }
+
+    // ---- 问题驱动调度 ----
+
+    #[test]
+    fn a_stable_world_keeps_the_ai_silent() {
+        let w = world();
+        let orch = orchestrated(96);
+        // 没有任何机会：即便所有层都「到点」，也不该调。
+        assert_eq!(orch.next_due(&w), Some(AiLayer::Director), "旧口径仍到点");
+        assert_eq!(
+            orch.next_due_opportunistic(&w, 0),
+            None,
+            "世界稳定、没有问题 → AI 必须安静"
+        );
+    }
+
+    #[test]
+    fn an_opportunity_wakes_only_its_own_layer() {
+        let w = world();
+        let mut orch = orchestrated(96);
+        orch.submit_opportunity(Opportunity::new(
+            OpportunityReason::RiderDispatchDilemma,
+            "大厅",
+            0,
+            30,
+        ));
+        assert_eq!(
+            orch.next_due_opportunistic(&w, 5),
+            Some(AiLayer::Rider),
+            "只有骑手层有真实问题 → 只叫醒骑手层"
+        );
+        // 消费掉之后又恢复安静。
+        let taken = orch.take_opportunity(AiLayer::Rider, &w, 5);
+        assert_eq!(
+            taken.map(|o| o.reason),
+            Some(OpportunityReason::RiderDispatchDilemma)
+        );
+        assert_eq!(orch.next_due_opportunistic(&w, 5), None);
+    }
+
+    #[test]
+    fn higher_priority_opportunity_wins_across_layers() {
+        let w = world();
+        let mut orch = orchestrated(96);
+        // 导演层供需失衡 vs 骑手层派单权衡：导演优先级更高。
+        orch.submit_opportunity(Opportunity::new(
+            OpportunityReason::RiderDispatchDilemma,
+            "大厅",
+            0,
+            30,
+        ));
+        orch.submit_opportunity(Opportunity::new(
+            OpportunityReason::DirectorSupplyDemand,
+            "world",
+            0,
+            30,
+        ));
+        assert_eq!(orch.next_due_opportunistic(&w, 5), Some(AiLayer::Director));
+    }
+
+    #[test]
+    fn opportunity_gate_off_falls_back_to_plain_interval() {
+        let w = world();
+        let mut orch = orchestrated(96);
+        orch.set_opportunity_gate(false);
+        assert_eq!(
+            orch.next_due_opportunistic(&w, 0),
+            Some(AiLayer::Director),
+            "门禁关掉时退回旧的纯到点逻辑"
+        );
+    }
+
+    #[test]
+    fn long_running_observation_never_grows_without_bound() {
+        let mut orch = orchestrated(96);
+        // 反复观察同一个问题 500 次：机会票据始终只有一张，不会积累成调用风暴。
+        for min in 0..500u64 {
+            orch.submit_opportunity(Opportunity::new(
+                OpportunityReason::RiderDispatchDilemma,
+                "dispatch",
+                min,
+                30,
+            ));
+            orch.expire_opportunities(min);
+        }
+        assert_eq!(orch.opportunities().len(), 1);
+        assert_eq!(orch.calls_today(0), 0, "光是观察不该消耗任何预算");
     }
 }

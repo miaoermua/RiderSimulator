@@ -40,6 +40,7 @@ pub mod brain;
 pub mod client;
 pub mod customer;
 pub mod director_brain;
+pub mod opportunity;
 pub mod orchestrator;
 pub mod protocol;
 pub mod task;
@@ -57,11 +58,15 @@ pub use director_brain::{
     DirectorBrain, DirectorOutcome, PreparedWorldPlan, ValidatedWorldOp, WorldFetch, WorldOp,
     WorldRequest, WorldResponse, WorldVerdict, validate_world_ops,
 };
+pub use opportunity::{
+    MAX_OPPORTUNITY_ATTEMPTS, Opportunity, OpportunityBoard, OpportunityReason, OpportunityVerdict,
+    stable_fingerprint,
+};
 pub use orchestrator::{AiLayer, AiOrchestrator, DEFAULT_MAX_CALLS_PER_DAY, LayerStats};
 pub use protocol::{
     ActKind, Action, BrainRequest, DecisionResponse, DecisionVerdict, MAX_PROMPT_BYTES,
-    MAX_RIDERS_IN_PROMPT, PROTOCOL_VERSION, PolicyPatch, RiderSnap, SimCtx, StationOp, TrimStats,
-    ValidatedAct, ValidatedPolicy, ValidatedStationOp, state_fingerprint, system_prompt,
-    user_prompt, validate_decision,
+    MAX_RIDERS_IN_PROMPT, PROTOCOL_VERSION, PolicyPatch, RiderSnap, SimCtx, StationBrief,
+    StationOp, TrimStats, ValidatedAct, ValidatedPolicy, ValidatedStationOp, state_fingerprint,
+    system_prompt, user_prompt, validate_decision,
 };
 pub use task::{RulingLimits, RulingSource, TaskJudge, TaskRuling};
